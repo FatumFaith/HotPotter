@@ -91,6 +91,17 @@
     <section class="card">
       <h2>实时画面（叠加标签框 / 3D 坐标轴 / 基座坐标）<span class="mono" id="det-summary">无目标</span></h2>
       <img id="stream" src="/stream.mjpg" alt="camera stream">
+      <div class="row" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);font-size:12px">
+        <span style="color:var(--muted)">相机曝光守护</span>
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer"><input type="checkbox" id="cam-guard" checked>自动守护</label>
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer"><input type="checkbox" id="cam-ae">自动曝光</label>
+        <span style="color:var(--muted)">曝光</span>
+        <input type="number" id="cam-exp" value="60" min="1" max="500" style="width:62px">
+        <span style="color:var(--muted)">增益</span>
+        <input type="number" id="cam-gain" value="24" min="0" max="128" style="width:56px">
+        <button class="sm ok" id="btn-cam-apply">应用并保存</button>
+        <span class="mono" id="cam-live" style="color:var(--muted)">实测：—</span>
+      </div>
       <div id="toast"></div>
     </section>
 
@@ -419,6 +430,18 @@ $("btn-disable").onclick = async () => {
   refresh();
 };
 
+// 相机曝光守护设置
+$("btn-cam-apply").onclick = async () => {
+  const r = await post("/api/camera/settings", {
+    cam_guard_enabled: $("cam-guard").checked,
+    cam_auto_exposure: $("cam-ae").checked,
+    cam_exposure: Number($("cam-exp").value),
+    cam_gain: Number($("cam-gain").value),
+  });
+  toast(r.message, r.ok);
+  refresh();
+};
+
 // Tasks
 $("btn-save-lift").onclick = async () => {
   const r = await post("/api/config", { lift_z_m: Number($("pk-lift-z").value) });
@@ -709,7 +732,19 @@ async function refresh() {
     if (s.config.lift_z_m !== undefined) $("pk-lift-z").value = s.config.lift_z_m;
     if (s.config.pot_above_z_m !== undefined) $("pk-pot-above-z").value = s.config.pot_above_z_m;
     if (s.config.pot_tag_id !== undefined) $("pt-pot-tag").value = s.config.pot_tag_id;
+    if (s.config.cam_guard_enabled !== undefined) $("cam-guard").checked = !!s.config.cam_guard_enabled;
+    if (s.config.cam_auto_exposure !== undefined) $("cam-ae").checked = !!s.config.cam_auto_exposure;
+    if (s.config.cam_exposure !== undefined) $("cam-exp").value = s.config.cam_exposure;
+    if (s.config.cam_gain !== undefined) $("cam-gain").value = s.config.cam_gain;
     cfgInit = true;
+  }
+
+  if (s.camera) {
+    const c = s.camera;
+    const expStr = c.exposure !== null && c.exposure !== undefined ? c.exposure : "—";
+    const gainStr = c.gain !== null && c.gain !== undefined ? c.gain : "—";
+    const recStr = c.guard_recoveries ? ` | 已自动恢复 ${c.guard_recoveries} 次` : "";
+    $("cam-live").textContent = `实测：exp=${expStr} gain=${gainStr}${recStr}`;
   }
 
   renderPoses(s.poses || []);

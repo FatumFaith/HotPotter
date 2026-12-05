@@ -37,7 +37,14 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CameraInfo, Image, JointState
 from std_msgs.msg import String
-from std_srvs.srv import Trigger
+from std_srvs.srv import SetBool, Trigger
+
+try:
+    from orbbec_camera_msgs.srv import GetInt32 as ObGetInt32
+    from orbbec_camera_msgs.srv import SetInt32 as ObSetInt32
+except Exception:
+    ObGetInt32 = None
+    ObSetInt32 = None
 
 from hotpotter_msgs.action import ExecuteWaypoints, GoHome, Gripper, MoveJoints
 from hotpotter_msgs.msg import DetectionArray
@@ -257,6 +264,10 @@ class BackendConfigStore:
         "active_pot_target_id": "",
         "ros_topdown_rpy_deg": [180.0, 0.0, -90.0],
         "ros_force_topdown": True,
+        "cam_guard_enabled": True,
+        "cam_auto_exposure": False,
+        "cam_exposure": 60,
+        "cam_gain": 24,
     }
 
     def __init__(self, path: Path) -> None:
@@ -300,6 +311,20 @@ class BackendConfigStore:
                 self.data["ros_force_topdown"] = bool(patch["ros_force_topdown"])
             if "ros_topdown_rpy_deg" in patch and isinstance(patch["ros_topdown_rpy_deg"], list) and len(patch["ros_topdown_rpy_deg"]) == 3:
                 self.data["ros_topdown_rpy_deg"] = [round(float(v), 2) for v in patch["ros_topdown_rpy_deg"]]
+            if "cam_guard_enabled" in patch:
+                self.data["cam_guard_enabled"] = bool(patch["cam_guard_enabled"])
+            if "cam_auto_exposure" in patch:
+                self.data["cam_auto_exposure"] = bool(patch["cam_auto_exposure"])
+            if "cam_exposure" in patch and patch["cam_exposure"] != "":
+                val = int(patch["cam_exposure"])
+                if not (1 <= val <= 500):
+                    raise ValueError("cam_exposure 需在 1 ~ 500 之间")
+                self.data["cam_exposure"] = val
+            if "cam_gain" in patch and patch["cam_gain"] != "":
+                val = int(patch["cam_gain"])
+                if not (0 <= val <= 128):
+                    raise ValueError("cam_gain 需在 0 ~ 128 之间")
+                self.data["cam_gain"] = val
             if "pot_tag_id" in patch and patch["pot_tag_id"] != "":
                 val = int(patch["pot_tag_id"])
                 if val < 0:
@@ -496,6 +521,23 @@ class HotpotOSBackend(Node):
         self.create_subscription(CameraInfo, "/camera/color/camera_info", self._on_info, 10, callback_group=cb)
         self.create_subscription(DetectionArray, "/detector/result", self._on_dets, 10, callback_group=cb)
         self.det_cli = self.create_client(Detect, "/detector/detect", callback_group=cb)
+
+        # 相机曝光守护 ROS 2 Service 客户端（防止 USB 闪断重连后自动曝光复原）
+        self._cam_stop_evt = threading.Event()
+        self._cam_live = {
+            "supported": ObGetInt32 is not None and ObSetInt32 is not None,
+            "exposure": None,
+            "gain": None,
+            "guard_recoveries": 0,
+            "last_check": "",
+        }
+        self._cam_get_exp_cli = self.create_client(ObGetInt32, "/camera/get_color_exposure", callback_group=cb) if ObGetInt32 else None
+        self._cam_get_gain_cli = self.create_client(ObGetInt32, "/camera/get_color_gain", callback_group=cb) if ObGetInt32 else None
+        self._cam_set_ae_cli = self.create_client(SetBool, "/camera/set_color_auto_exposure", callback_group=cb)
+        self._cam_set_awb_cli = self.create_client(SetBool, "/camera/set_color_auto_white_balance", callback_group=cb)
+        self._cam_set_exp_cli = self.create_client(ObSetInt32, "/camera/set_color_exposure", callback_group=cb) if ObSetInt32 else None
+        self._cam_set_gain_cli = self.create_client(ObSetInt32, "/camera/set_color_gain", callback_group=cb) if ObSetInt32 else None
+        threading.Thread(target=self._camera_guard_loop, daemon=True).start()
 
         # HotpotOS 上层任务协议对接（监视 + 下发）
         self.create_subscription(String, "/hotpotos/task/feedback", self._on_hotpotos_feedback, task_qos, callback_group=cb)
@@ -1349,6 +1391,85 @@ class HotpotOSBackend(Node):
         return True, f"已向 HotpotOS 下发任务 #{tid[:8]}（tag {food_tag_id}{extra}）"
 
     # ------------------------------------------------------------------
+    # 相机曝光守护（防 USB 闪断重连恢复出厂自动曝光）
+    # ------------------------------------------------------------------
+    def _call_srv_sync(self, cli, req, timeout_s: float = 1.5):
+        if cli is None or not cli.wait_for_service(timeout_sec=min(timeout_s, 0.5)):
+            return None
+        fut = cli.call_async(req)
+        dl = time.monotonic() + timeout_s
+        while not fut.done():
+            if self._cam_stop_evt.is_set() or time.monotonic() > dl:
+                return None
+            time.sleep(0.02)
+        try:
+            return fut.result()
+        except Exception:
+            return None
+
+    def _apply_camera_hw(self, *, auto_exposure: bool, exposure: int, gain: int) -> bool:
+        ok = False
+        r_ae = self._call_srv_sync(self._cam_set_ae_cli, SetBool.Request(data=bool(auto_exposure)), 1.5)
+        if r_ae is not None and r_ae.success:
+            ok = True
+        if not auto_exposure and ObSetInt32 is not None:
+            r_exp = self._call_srv_sync(self._cam_set_exp_cli, ObSetInt32.Request(data=int(exposure)), 1.5)
+            r_gain = self._call_srv_sync(self._cam_set_gain_cli, ObSetInt32.Request(data=int(gain)), 1.5)
+            self._call_srv_sync(self._cam_set_awb_cli, SetBool.Request(data=True), 1.0)
+            ok = bool((r_exp and r_exp.success) or (r_gain and r_gain.success))
+        return ok
+
+    def apply_camera_settings(self, body: dict) -> tuple[bool, str]:
+        cfg = self.cfg_store.update(body)
+        ae = bool(cfg["cam_auto_exposure"])
+        exp = int(cfg["cam_exposure"])
+        gain = int(cfg["cam_gain"])
+        guard = bool(cfg["cam_guard_enabled"])
+        ok = self._apply_camera_hw(auto_exposure=ae, exposure=exp, gain=gain)
+        with self._lock:
+            if ok and not ae:
+                self._cam_live["exposure"] = exp
+                self._cam_live["gain"] = gain
+        mode_txt = "自动曝光" if ae else f"手动曝光={exp}, 增益={gain}"
+        guard_txt = "守护开" if guard else "守护关"
+        if not ok:
+            return False, f"配置已保存（{mode_txt} / {guard_txt}），但相机曝光服务暂未响应（待相机在线后守护将自动下发）"
+        return True, f"已应用并保存相机参数：{mode_txt}（{guard_txt}）"
+
+    def _camera_guard_loop(self) -> None:
+        time.sleep(2.5)
+        while not self._cam_stop_evt.is_set():
+            try:
+                cfg = self.cfg_store.get_all()
+                if ObGetInt32 is not None:
+                    r_exp = self._call_srv_sync(self._cam_get_exp_cli, ObGetInt32.Request(), 1.2)
+                    r_gain = self._call_srv_sync(self._cam_get_gain_cli, ObGetInt32.Request(), 1.2)
+                    cur_exp = int(r_exp.data) if (r_exp and r_exp.success) else None
+                    cur_gain = int(r_gain.data) if (r_gain and r_gain.success) else None
+                    with self._lock:
+                        if cur_exp is not None:
+                            self._cam_live["exposure"] = cur_exp
+                        if cur_gain is not None:
+                            self._cam_live["gain"] = cur_gain
+                        self._cam_live["last_check"] = datetime.now().strftime("%H:%M:%S")
+
+                    if bool(cfg.get("cam_guard_enabled", True)) and not bool(cfg.get("cam_auto_exposure", False)):
+                        tgt_exp = int(cfg.get("cam_exposure", 60))
+                        tgt_gain = int(cfg.get("cam_gain", 24))
+                        if (cur_exp is not None and cur_exp != tgt_exp) or (cur_gain is not None and cur_gain != tgt_gain):
+                            if self._apply_camera_hw(auto_exposure=False, exposure=tgt_exp, gain=tgt_gain):
+                                with self._lock:
+                                    self._cam_live["exposure"] = tgt_exp
+                                    self._cam_live["gain"] = tgt_gain
+                                    self._cam_live["guard_recoveries"] += 1
+                                msg = f"[相机守护] 检测到曝光重置 (exp={cur_exp}→{tgt_exp}, gain={cur_gain}→{tgt_gain})，已自动恢复"
+                                self.get_logger().warn(msg)
+                                self._log_task(msg)
+            except Exception:
+                pass
+            self._cam_stop_evt.wait(5.0)
+
+    # ------------------------------------------------------------------
     # 标准 /control/* ROS 2 Services & Actions（直连 HotpotOS）
     # ------------------------------------------------------------------
     def _srv_transform(self, req: Transform.Request, res: Transform.Response):
@@ -1521,6 +1642,7 @@ class HotpotOSBackend(Node):
                 else [{"id": i["id"], "cam_mm": i["cam_mm"], "base_mm": i["base_mm"]} for i in det["items"]],
                 "task": dict(self._task_state),
                 "config": self.cfg_store.get_all(),
+                "camera": dict(self._cam_live),
                 "poses": self.pose_store.list_all(),
                 "pot_targets": self.pot_target_store.list_all(),
                 "hotpotos": {
@@ -1639,8 +1761,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.node.pose_store.delete(name)
                 ok, msg = True, f"已删除位置「{name}」"
             elif path == "/api/config":
-                self.node.cfg_store.update(body)
-                ok, msg = True, f"后端配置已保存（抬升偏置 {self.node.cfg_store.get_all()['lift_z_m']}m）"
+                c = self.node.cfg_store.update(body)
+                ok, msg = True, f"后端配置已保存（抬升 {c['lift_z_m']}m / 锅上方 {c['pot_above_z_m']}m）"
+            elif path == "/api/camera/settings":
+                ok, msg = self.node.apply_camera_settings(body)
             elif path == "/api/pot_targets/survey":
                 ok, msg, _entry = self.node.survey_pot_target(
                     target_id=str(body.get("id", "")),
@@ -1729,6 +1853,7 @@ def main() -> int:
         pass
     finally:
         node._cancel_event.set()
+        node._cam_stop_evt.set()
         server.server_close()
         executor.shutdown()
         node.destroy_node()
