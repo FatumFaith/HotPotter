@@ -258,10 +258,14 @@ class PoseStore:
 # ----------------------------------------------------------------------
 class BackendConfigStore:
     DEFAULTS = {
+        "speed_pct": 15,
         "grasp_z_m": 0.03,
         "pre_z_m": 0.02,
         "lift_z_m": 0.04,
         "pot_above_z_m": 0.09,
+        "place_z_m": 0.0,
+        "open_mm": 75.0,
+        "close_mm": 10.0,
         "pot_tag_id": 2,
         "active_pot_target_id": "",
         "ros_topdown_rpy_deg": [180.0, 0.0, -90.0],
@@ -300,6 +304,8 @@ class BackendConfigStore:
 
     def update(self, patch: dict) -> dict:
         with self._lock:
+            if "speed_pct" in patch and patch["speed_pct"] != "":
+                self.data["speed_pct"] = max(1, min(50, int(patch["speed_pct"])))
             if "grasp_z_m" in patch and patch["grasp_z_m"] != "":
                 self.data["grasp_z_m"] = round(float(patch["grasp_z_m"]), 4)
             if "pre_z_m" in patch and patch["pre_z_m"] != "":
@@ -314,6 +320,12 @@ class BackendConfigStore:
                 if not (0.0 <= val <= 0.25):
                     raise ValueError("pot_above_z_m 需在 0.0 ~ 0.25 米之间")
                 self.data["pot_above_z_m"] = round(val, 4)
+            if "place_z_m" in patch and patch["place_z_m"] != "":
+                self.data["place_z_m"] = round(float(patch["place_z_m"]), 4)
+            if "open_mm" in patch and patch["open_mm"] != "":
+                self.data["open_mm"] = round(max(0.0, min(80.0, float(patch["open_mm"]))), 1)
+            if "close_mm" in patch and patch["close_mm"] != "":
+                self.data["close_mm"] = round(max(0.0, min(80.0, float(patch["close_mm"]))), 1)
             if "ros_force_topdown" in patch:
                 self.data["ros_force_topdown"] = bool(patch["ros_force_topdown"])
             if "ros_auto_yaw" in patch:
@@ -470,7 +482,7 @@ class HotpotOSBackend(Node):
         self._stream_scale = min(max(stream_scale, 0.3), 1.0)
         self._last_encode_t = 0.0
 
-        self.speed_pct = max(1, min(50, int(default_speed_pct)))
+        self.speed_pct = max(1, min(50, int(self.cfg_store.get_all().get("speed_pct", default_speed_pct))))
         self.min_z_m = 0.02
         self.max_radius_m = 0.62
         self.gripper_max_mm = 80.0
@@ -779,13 +791,42 @@ class HotpotOSBackend(Node):
         if not self._arm_connected or self.piper is None:
             raise RuntimeError(f"机械臂未连接（{self.can_iface}: {self._arm_error}）")
 
+    def _sync_shared_to_hotpotos_yaml(self, cfg: dict | None = None) -> None:
+        """将共用参数（速度、夹爪开合）同步落盘到 HotpotOS planner_real.yaml，供 real_task_manager 热重载。"""
+        if not self.hotpotos_yaml.is_file():
+            return
+        try:
+            c = cfg or self.cfg_store.get_all()
+            raw = yaml.safe_load(self.hotpotos_yaml.read_text(encoding="utf-8")) or {}
+            raw["speed_ratio"] = round(max(0.05, min(0.5, float(c.get("speed_pct", self.speed_pct)) / 100.0)), 3)
+            raw["gripper_open_m"] = round(float(c.get("open_mm", 75.0)) * 1e-3, 4)
+            raw["gripper_closed_m"] = round(float(c.get("close_mm", 10.0)) * 1e-3, 4)
+            self.hotpotos_yaml.write_text(yaml.safe_dump(raw, sort_keys=False, allow_unicode=True), encoding="utf-8")
+        except Exception:
+            pass
+
+    def update_shared_config(self, patch: dict) -> tuple[bool, str]:
+        c = self.cfg_store.update(patch)
+        if "speed_pct" in patch and patch["speed_pct"] != "":
+            self.speed_pct = int(c["speed_pct"])
+            if self._arm_connected and self.piper is not None and self._ctrl_mode == 0x01:
+                with self._can_lock:
+                    self.piper.MotionCtrl_2(0x01, 0x01, self.speed_pct, 0x00)
+        self._sync_shared_to_hotpotos_yaml(c)
+        return True, (
+            f"共用参数已落盘并同步 HotpotOS（grasp_z={c['grasp_z_m']}m, pre_z={c['pre_z_m']}m, "
+            f"lift_z={c['lift_z_m']}m, 锅上方={c['pot_above_z_m']}m, 夹爪={c['open_mm']}/{c['close_mm']}mm, 速度={c['speed_pct']}%）"
+        )
+
     def set_speed(self, speed_pct: int) -> tuple[bool, str]:
         spd = max(1, min(50, int(speed_pct)))
         self.speed_pct = spd
+        self.cfg_store.update({"speed_pct": spd})
+        self._sync_shared_to_hotpotos_yaml()
         if self._arm_connected and self.piper is not None and self._ctrl_mode == 0x01:
             with self._can_lock:
                 self.piper.MotionCtrl_2(0x01, 0x01, spd, 0x00)
-        return True, f"速度已设为 {spd}%（安全上限 50%）"
+        return True, f"速度已设为 {spd}% 并落盘同步 HotpotOS（安全上限 50%）"
 
     def _soft_clear_ik_error(self) -> bool:
         """不失能软清错：针对 0x02(无解)/0x03(奇异)/0x04(目标超限)，原地重发当前关节角清状态。"""
@@ -1180,25 +1221,29 @@ class HotpotOSBackend(Node):
         return self._start_task(f"回到位置「{pose_name}」", run)
 
     def start_pick_task(self, params: dict) -> tuple[bool, str]:
+        # 每次启动夹持任务时同步落盘右侧共用参数，确保与 HotpotOS 完整任务完全一致
+        patch = {}
+        for k in ("grasp_z_m", "pre_z_m", "lift_z_m", "pot_above_z_m", "place_z_m", "open_mm", "close_mm", "speed_pct"):
+            if k in params and params[k] not in ("", None):
+                patch[k] = params[k]
+        if all(k in params for k in ("roll_deg", "pitch_deg", "yaw_deg")):
+            patch["ros_topdown_rpy_deg"] = [float(params["roll_deg"]), float(params["pitch_deg"]), float(params["yaw_deg"])]
+        if patch:
+            self.cfg_store.update(patch)
+            self._sync_shared_to_hotpotos_yaml()
         cfg = self.cfg_store.get_all()
         tag_id = int(params.get("tag_id", 3))
-        grasp_z = float(params.get("grasp_z_m", 0.03))
-        pre_z = float(params.get("pre_z_m", 0.02))
-        lift_z_raw = params.get("lift_z_m", "")
-        lift_z = float(cfg["lift_z_m"]) if lift_z_raw in ("", None) else float(lift_z_raw)
-        pot_above_raw = params.get("pot_above_z_m", "")
-        pot_above_z = float(cfg.get("pot_above_z_m", 0.09)) if pot_above_raw in ("", None) else float(pot_above_raw)
-        place_z = float(params.get("place_z_m", 0.02))
+        grasp_z = float(cfg["grasp_z_m"])
+        pre_z = float(cfg["pre_z_m"])
+        lift_z = float(cfg["lift_z_m"])
+        pot_above_z = float(cfg["pot_above_z_m"])
+        place_z = float(cfg["place_z_m"])
         place_pose = str(params.get("place_pose", "")).strip()
         place_pot_target_id = str(params.get("place_pot_target_id", "")).strip()
-        rpy = [
-            float(params.get("roll_deg", 180.0)),
-            float(params.get("pitch_deg", 0.0)),
-            float(params.get("yaw_deg", -90.0)),
-        ]
-        open_mm = float(params.get("open_mm", 75.0))
-        close_mm = float(params.get("close_mm", 10.0))
-        spd = max(1, min(50, int(params.get("speed_pct", self.speed_pct))))
+        rpy = list(cfg.get("ros_topdown_rpy_deg", [180.0, 0.0, -90.0]))
+        open_mm = float(cfg["open_mm"])
+        close_mm = float(cfg["close_mm"])
+        spd = max(1, min(50, int(cfg.get("speed_pct", self.speed_pct))))
 
         def run():
             self._log_task(f"1/5 检测目标 tag {tag_id} 并手眼变换...", "视觉检测")
@@ -1347,7 +1392,10 @@ class HotpotOSBackend(Node):
         if "clearance_m" in body and body["clearance_m"] != "":
             raw["clearance_m"] = float(body["clearance_m"])
         if "speed_ratio" in body and body["speed_ratio"] != "":
-            raw["speed_ratio"] = min(max(float(body["speed_ratio"]), 0.05), 0.5)
+            sr = min(max(float(body["speed_ratio"]), 0.05), 0.5)
+            raw["speed_ratio"] = sr
+            self.speed_pct = max(1, min(50, int(round(sr * 100.0))))
+            self.cfg_store.update({"speed_pct": self.speed_pct})
 
         pot_name = str(body.get("pot_view_name", "")).strip()
         if pot_name:
@@ -1380,7 +1428,7 @@ class HotpotOSBackend(Node):
             self.cfg_store.update({"pot_tag_id": int(pt["pot_tag_id"]), "active_pot_target_id": pt["id"]})
 
         self.hotpotos_yaml.write_text(yaml.safe_dump(raw, sort_keys=False, allow_unicode=True), encoding="utf-8")
-        return True, "已写入 HotpotOS planner_real.yaml（如 real_task_manager 已运行，重启即可加载新视角与锅目标）"
+        return True, "已落盘 HotpotOS planner_real.yaml（Task Manager 每次接单自动热重载，无需重启）"
 
     def submit_hotpotos_task(self, food_tag_id: int, pot_target_id: str = "") -> tuple[bool, str]:
         pt_id = str(pot_target_id or "").strip()
@@ -1567,6 +1615,8 @@ class HotpotOSBackend(Node):
                 pre_z = float(cfg.get("pre_z_m", 0.02))
                 lift_z = float(cfg.get("lift_z_m", 0.04))
                 pot_above_z = float(cfg.get("pot_above_z_m", 0.09))
+                place_z = float(cfg.get("place_z_m", 0.0))
+                open_mm = float(cfg.get("open_mm", 75.0))
 
                 # 先解析全部途径点到 base_link
                 parsed: list[tuple[list[float], np.ndarray]] = []
@@ -1594,9 +1644,9 @@ class HotpotOSBackend(Node):
                 if len(parsed) == 2:
                     with self._lock:
                         cur_grip = self._gripper_mm
-                    if cur_grip < 60.0:
-                        self._log_task(f"[ROS Action] 抓取前自动张开夹爪（当前 {cur_grip:.1f}mm → 75mm）", "张开夹爪")
-                        self._set_gripper_direct(75.0, 0.6)
+                    if cur_grip < max(open_mm - 12.0, 40.0):
+                        self._log_task(f"[ROS Action] 抓取前自动张开夹爪（当前 {cur_grip:.1f}mm → {open_mm:.0f}mm）", "张开夹爪")
+                        self._set_gripper_direct(open_mm, 0.6)
                     gx, gy, gz = parsed[1][0]
                     grasp_h = max(gz + grasp_z, self.min_z_m)
                     pre_h = grasp_h + max(pre_z, 0.01)
@@ -1606,11 +1656,11 @@ class HotpotOSBackend(Node):
                 # 2) MOVE_TO_POT (3点: lift_food, above_pot, release)：
                 #    - wp#1: 食材抬升 lift_z
                 #    - wp#2: 锅目标正上方 +pot_above_z（默认 90mm）
-                #    - wp#3: 垂直向下平移 pot_above_z 到达锅目标 release
+                #    - wp#3: 垂直向下平移 pot_above_z 到达锅目标 release + place_z
                 elif len(parsed) == 3:
                     fx, fy, fz = parsed[0][0]
                     rx, ry, rz = parsed[2][0]
-                    release_z = max(rz, self.min_z_m)
+                    release_z = max(rz + place_z, self.min_z_m)
                     above_pot_z = release_z + max(pot_above_z, 0.01)
                     parsed[0][0][2] = max(fz, release_z + lift_z)
                     parsed[1][0] = [rx, ry, above_pot_z]
@@ -1816,8 +1866,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.node.pose_store.delete(name)
                 ok, msg = True, f"已删除位置「{name}」"
             elif path == "/api/config":
-                c = self.node.cfg_store.update(body)
-                ok, msg = True, f"后端配置已保存（抬升 {c['lift_z_m']}m / 锅上方 {c['pot_above_z_m']}m）"
+                ok, msg = self.node.update_shared_config(body)
             elif path == "/api/camera/settings":
                 ok, msg = self.node.apply_camera_settings(body)
             elif path == "/api/pot_targets/survey":
