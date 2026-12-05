@@ -258,12 +258,15 @@ class PoseStore:
 # ----------------------------------------------------------------------
 class BackendConfigStore:
     DEFAULTS = {
+        "grasp_z_m": 0.03,
+        "pre_z_m": 0.02,
         "lift_z_m": 0.04,
         "pot_above_z_m": 0.09,
         "pot_tag_id": 2,
         "active_pot_target_id": "",
         "ros_topdown_rpy_deg": [180.0, 0.0, -90.0],
         "ros_force_topdown": True,
+        "ros_auto_yaw": True,
         "cam_guard_enabled": True,
         "cam_auto_exposure": False,
         "cam_exposure": 60,
@@ -297,6 +300,10 @@ class BackendConfigStore:
 
     def update(self, patch: dict) -> dict:
         with self._lock:
+            if "grasp_z_m" in patch and patch["grasp_z_m"] != "":
+                self.data["grasp_z_m"] = round(float(patch["grasp_z_m"]), 4)
+            if "pre_z_m" in patch and patch["pre_z_m"] != "":
+                self.data["pre_z_m"] = round(float(patch["pre_z_m"]), 4)
             if "lift_z_m" in patch and patch["lift_z_m"] != "":
                 val = float(patch["lift_z_m"])
                 if not (0.0 <= val <= 0.25):
@@ -309,6 +316,8 @@ class BackendConfigStore:
                 self.data["pot_above_z_m"] = round(val, 4)
             if "ros_force_topdown" in patch:
                 self.data["ros_force_topdown"] = bool(patch["ros_force_topdown"])
+            if "ros_auto_yaw" in patch:
+                self.data["ros_auto_yaw"] = bool(patch["ros_auto_yaw"])
             if "ros_topdown_rpy_deg" in patch and isinstance(patch["ros_topdown_rpy_deg"], list) and len(patch["ros_topdown_rpy_deg"]) == 3:
                 self.data["ros_topdown_rpy_deg"] = [round(float(v), 2) for v in patch["ros_topdown_rpy_deg"]]
             if "cam_guard_enabled" in patch:
@@ -1552,8 +1561,15 @@ class HotpotOSBackend(Node):
             try:
                 cfg = self.cfg_store.get_all()
                 force_td = bool(cfg.get("ros_force_topdown", True))
+                auto_yaw = bool(cfg.get("ros_auto_yaw", True))
                 td_rpy = tuple(float(v) for v in cfg.get("ros_topdown_rpy_deg", [180.0, 0.0, -90.0]))
-                resolved: list[PoseStamped] = []
+                grasp_z = float(cfg.get("grasp_z_m", 0.03))
+                pre_z = float(cfg.get("pre_z_m", 0.02))
+                lift_z = float(cfg.get("lift_z_m", 0.04))
+                pot_above_z = float(cfg.get("pot_above_z_m", 0.09))
+
+                # 先解析全部途径点到 base_link
+                parsed: list[tuple[list[float], np.ndarray]] = []
                 for idx, wp in enumerate(req.waypoints):
                     if (req.frame or "base").lower() == "camera":
                         p, q = wp.pose.position, wp.pose.orientation
@@ -1563,26 +1579,65 @@ class HotpotOSBackend(Node):
                         Tb = self._cam_to_base_T(make_T((p.x, p.y, p.z), (q.x, q.y, q.z, q.w)), st)
                         if Tb is None:
                             raise RuntimeError(f"wp#{idx} 相机系转换失败")
-                        xyz = tuple(float(v) for v in Tb[:3, 3])
+                        xyz = [float(v) for v in Tb[:3, 3]]
                         R_wp = Tb[:3, :3]
                     else:
                         p, q = wp.pose.position, wp.pose.orientation
-                        xyz = (float(p.x), float(p.y), float(p.z))
+                        xyz = [float(p.x), float(p.y), float(p.z)]
                         R_wp = quat_to_rot((q.x, q.y, q.z, q.w))
+                    parsed.append((xyz, R_wp))
 
-                    # AprilTag 的 +Z 朝上，若直接当作 TCP 姿态会导致夹爪倒扣超限；默认统一修正为竖直向下抓取姿态
+                # 语义增强：
+                # 1) MOVE_TO_FOOD (2点: above_food, grasp)：
+                #    - 下探前自动确认夹爪已张开（避免上次任务失败后夹爪仍闭合）
+                #    - 使用世界坐标系竖直 Z 偏置（grasp_z / pre_z），避免标签倾斜导致 XY 漂移
+                if len(parsed) == 2:
+                    with self._lock:
+                        cur_grip = self._gripper_mm
+                    if cur_grip < 60.0:
+                        self._log_task(f"[ROS Action] 抓取前自动张开夹爪（当前 {cur_grip:.1f}mm → 75mm）", "张开夹爪")
+                        self._set_gripper_direct(75.0, 0.6)
+                    gx, gy, gz = parsed[1][0]
+                    grasp_h = max(gz + grasp_z, self.min_z_m)
+                    pre_h = grasp_h + max(pre_z, 0.01)
+                    parsed[0][0][2] = pre_h
+                    parsed[1][0][2] = grasp_h
+
+                # 2) MOVE_TO_POT (3点: lift_food, above_pot, release)：
+                #    - wp#1: 食材抬升 lift_z
+                #    - wp#2: 锅目标正上方 +pot_above_z（默认 90mm）
+                #    - wp#3: 垂直向下平移 pot_above_z 到达锅目标 release
+                elif len(parsed) == 3:
+                    fx, fy, fz = parsed[0][0]
+                    rx, ry, rz = parsed[2][0]
+                    release_z = max(rz, self.min_z_m)
+                    above_pot_z = release_z + max(pot_above_z, 0.01)
+                    parsed[0][0][2] = max(fz, release_z + lift_z)
+                    parsed[1][0] = [rx, ry, above_pot_z]
+                    parsed[2][0] = [rx, ry, release_z]
+                    self._log_task(
+                        f"[ROS Action] MOVE_TO_POT：先到锅上方 +{pot_above_z*1000:.0f}mm (Z={above_pot_z*1000:.1f}mm)，再垂直下放至 Z={release_z*1000:.1f}mm"
+                    )
+
+                resolved: list[PoseStamped] = []
+                for idx, (xyz, R_wp) in enumerate(parsed):
+                    # AprilTag 的 +Z 朝上，统一转为指尖竖直向下；开启 ros_auto_yaw 时让 Yaw 顺着臂平面 atan2(y,x)，避免 J4 扭转超限
                     if force_td or float(R_wp[2, 2]) > 0.0:
-                        rpy = td_rpy
+                        if auto_yaw:
+                            yaw_deg = math.degrees(math.atan2(xyz[1], xyz[0]))
+                            rpy = (td_rpy[0], td_rpy[1], yaw_deg)
+                        else:
+                            rpy = td_rpy
                     else:
                         rpy = tuple(math.degrees(v) for v in rot_to_rpy_rad(R_wp))
 
                     self._log_task(
-                        f"[ROS Action] wp#{idx+1}/{len(req.waypoints)} -> {[round(v*1000,1) for v in xyz]}mm rpy={[round(v,1) for v in rpy]}°",
+                        f"[ROS Action] wp#{idx+1}/{len(parsed)} -> {[round(v*1000,1) for v in xyz]}mm rpy={[round(v,1) for v in rpy]}°",
                         "ROS 途径点",
                     )
-                    gh.publish_feedback(ExecuteWaypoints.Feedback(current_index=idx, total=len(req.waypoints), dist_mm=0.0))
-                    self._move_tcp_direct(xyz, rpy, spd)
-                    resolved.append(wp)
+                    gh.publish_feedback(ExecuteWaypoints.Feedback(current_index=idx, total=len(parsed), dist_mm=0.0))
+                    self._move_tcp_direct(tuple(xyz), rpy, spd)
+                    resolved.append(req.waypoints[idx])
                 res.resolved_base = resolved
                 res.success, res.message = True, f"全部 {len(resolved)} 点执行完成"
                 gh.succeed()
