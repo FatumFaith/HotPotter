@@ -480,6 +480,7 @@ class HotpotOSBackend(Node):
         self.hotpotos_yaml = hotpotos_yaml
         self.pose_store = PoseStore(poses_json)
         self.pot_target_store = PotTargetStore(pot_targets_json or (poses_json.parent / "pot_targets.json"))
+        self.pot_slots_state_path = (pot_targets_json or (poses_json.parent / "pot_targets.json")).parent / "pot_slots_state.json"
         self.cfg_store = BackendConfigStore(backend_cfg_json or (poses_json.parent / "backend_config.json"))
         self._stream_period = 1.0 / max(stream_fps, 1.0)
         self._stream_scale = min(max(stream_scale, 0.3), 1.0)
@@ -527,7 +528,7 @@ class HotpotOSBackend(Node):
         }
         self._hotpotos_current: dict | None = None
         self._hotpotos_history: list[str] = []
-        self._hotpotos_view_names = {"pot_view_name": "", "food_view_name": ""}
+        self._hotpotos_view_names = {"pot_view_name": "", "food_view_name": "", "serve_pose_name": ""}
 
         self.piper: C_PiperInterface_V2 | None = None
         self._connect_can()
@@ -1409,12 +1410,36 @@ class HotpotOSBackend(Node):
                 self._task_state["logs"].append(f"[HotpotOS] {line}")
                 self._task_state["logs"] = self._task_state["logs"][-40:]
 
+    def read_pot_slots_occupied(self) -> dict[str, int]:
+        if not self.pot_slots_state_path.is_file():
+            return {}
+        try:
+            raw = json.loads(self.pot_slots_state_path.read_text(encoding="utf-8"))
+            occ = raw.get("occupied", {}) if isinstance(raw, dict) else {}
+            return {str(k): int(v) for k, v in occ.items()}
+        except Exception:
+            return {}
+
+    def reset_pot_slots(self, slot_id: str = "") -> tuple[bool, str]:
+        occ = self.read_pot_slots_occupied()
+        sid = str(slot_id or "").strip()
+        if sid:
+            occ.pop(sid, None)
+            msg = f"已将锅位「{sid}」重置为空闲"
+        else:
+            occ = {}
+            msg = "已将全部锅位重置为空闲"
+        self.pot_slots_state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.pot_slots_state_path.write_text(json.dumps({"occupied": occ}, ensure_ascii=False, indent=2), encoding="utf-8")
+        return True, msg
+
     def read_hotpotos_config(self) -> dict:
         if not self.hotpotos_yaml.is_file():
             return {"exists": False, "path": str(self.hotpotos_yaml)}
         raw = yaml.safe_load(self.hotpotos_yaml.read_text(encoding="utf-8")) or {}
         pot_rad = [float(v) for v in raw.get("pot_view_joints_rad", [0.0] * 6)]
         food_rad = [float(v) for v in raw.get("food_view_joints_rad", [0.0] * 6)]
+        serve_rad = [float(v) for v in raw.get("serve_pose_joints_rad", [])] if isinstance(raw.get("serve_pose_joints_rad"), list) else []
         rel = raw.get("tag_to_release") or {}
         rel_pos = [round(float(v) * 1000.0, 1) for v in rel.get("position_m", [0.0, 0.0, 0.15])[:3]]
         return {
@@ -1424,8 +1449,10 @@ class HotpotOSBackend(Node):
             "food_tag_ids": [int(v) for v in raw.get("food_tag_ids", [])],
             "pot_view_joints_deg": [round(math.degrees(v), 2) for v in pot_rad],
             "food_view_joints_deg": [round(math.degrees(v), 2) for v in food_rad],
+            "serve_pose_joints_deg": [round(math.degrees(v), 2) for v in serve_rad],
             "pot_view_name": self._hotpotos_view_names["pot_view_name"],
             "food_view_name": self._hotpotos_view_names["food_view_name"],
+            "serve_pose_name": self._hotpotos_view_names["serve_pose_name"],
             "active_pot_target_id": self.cfg_store.get_all().get("active_pot_target_id", ""),
             "tag_to_release_mm": rel_pos,
             "clearance_m": float(raw.get("clearance_m", 0.12)),
@@ -1465,6 +1492,14 @@ class HotpotOSBackend(Node):
             raw["food_view_joints_rad"] = [round(math.radians(v), 5) for v in item["joints_deg"]]
             self._hotpotos_view_names["food_view_name"] = food_name
 
+        serve_name = str(body.get("serve_pose_name", "")).strip()
+        if serve_name:
+            item = self.pose_store.get(serve_name)
+            if item is None:
+                return False, f"出菜固定位「{serve_name}」不存在"
+            raw["serve_pose_joints_rad"] = [round(math.radians(v), 5) for v in item["joints_deg"]]
+            self._hotpotos_view_names["serve_pose_name"] = serve_name
+
         pot_target_id = str(body.get("pot_target_id", "")).strip()
         if pot_target_id:
             pt = self.pot_target_store.get(pot_target_id)
@@ -1482,21 +1517,23 @@ class HotpotOSBackend(Node):
         self.hotpotos_yaml.write_text(yaml.safe_dump(raw, sort_keys=False, allow_unicode=True), encoding="utf-8")
         return True, "已落盘 HotpotOS planner_real.yaml（Task Manager 每次接单自动热重载，无需重启）"
 
-    def submit_hotpotos_task(self, food_tag_id: int, pot_target_id: str = "") -> tuple[bool, str]:
+    def submit_hotpotos_task(self, food_tag_id: int, pot_target_id: str = "", action: str = "place") -> tuple[bool, str]:
         pt_id = str(pot_target_id or "").strip()
-        if pt_id:
+        if pt_id and action == "place":
             ok, msg = self.apply_pot_target_to_hotpotos(pt_id)
             if not ok:
                 return False, msg
         if self.hotpotos_submit_pub.get_subscription_count() <= 0:
             return False, "HotpotOS Task Manager 未在线（请先启动 python3 -m hotpotos.real_task_manager）"
         tid = str(uuid.uuid4())
-        # HotpotOS task_protocol 严格校验只允许 {"task_id", "food_tag_id"}；pot_target_id 已通过 planner_real.yaml 热重载生效
         payload: dict = {"task_id": tid, "food_tag_id": int(food_tag_id)}
+        if action == "retrieve":
+            payload["action"] = "retrieve"
         self.hotpotos_submit_pub.publish(String(data=json.dumps(payload)))
-        extra = f", pot_target={pt_id}" if pt_id else ""
-        self._log_task(f"已向 HotpotOS 下发任务 #{tid[:8]}（food_tag_id={food_tag_id}{extra}）")
-        return True, f"已向 HotpotOS 下发任务 #{tid[:8]}（tag {food_tag_id}{extra}）"
+        act_lbl = "取出" if action == "retrieve" else "下锅"
+        extra = f", pot_target={pt_id}" if (pt_id and action == "place") else ""
+        self._log_task(f"已向 HotpotOS 下发{act_lbl}任务 #{tid[:8]}（food_tag_id={food_tag_id}{extra}）")
+        return True, f"已向 HotpotOS 下发{act_lbl}任务 #{tid[:8]}（tag {food_tag_id}{extra}）"
 
     # ------------------------------------------------------------------
     # 相机曝光守护（防 USB 闪断重连恢复出厂自动曝光）
@@ -1829,6 +1866,7 @@ class HotpotOSBackend(Node):
                 "camera": dict(self._cam_live),
                 "poses": self.pose_store.list_all(),
                 "pot_targets": self.pot_target_store.list_all(),
+                "pot_slots_occupied": self.read_pot_slots_occupied(),
                 "hotpotos": {
                     "task_manager_online": self.hotpotos_submit_pub.get_subscription_count() > 0,
                     "config": self.read_hotpotos_config(),
@@ -1971,13 +2009,18 @@ class Handler(BaseHTTPRequestHandler):
                 ok, msg = True, f"已删除锅目标「{tid}」"
             elif path == "/api/pot_targets/apply":
                 ok, msg = self.node.apply_pot_target_to_hotpotos(str(body.get("id", "")))
+            elif path == "/api/pot_slots/reset":
+                ok, msg = self.node.reset_pot_slots(str(body.get("id", "")))
             elif path == "/api/hotpotos/config":
                 ok, msg = self.node.save_hotpotos_config(body)
             elif path == "/api/hotpotos/submit":
                 ok, msg = self.node.submit_hotpotos_task(
                     int(body.get("food_tag_id", 3)),
                     pot_target_id=str(body.get("pot_target_id", "")),
+                    action=str(body.get("action", "place")),
                 )
+            elif path == "/api/hotpotos/retrieve":
+                ok, msg = self.node.submit_hotpotos_task(int(body.get("food_tag_id", 3)), action="retrieve")
             elif path == "/api/hotpotos/abort":
                 ok, msg = self.node.safe_stop()
             else:

@@ -116,11 +116,12 @@
       </div>
       <div class="row" style="margin-bottom:8px">
         <span style="font-size:12px;color:var(--muted)">食材Tag</span>
-        <input type="number" id="hp-submit-tag" value="3" min="0" style="width:62px">
-        <span style="font-size:12px;color:var(--muted)">锅目标ID</span>
-        <select id="hp-submit-pot-target" style="width:128px"><option value="">用当前配置</option></select>
-        <button class="primary sm" id="btn-hp-submit">下发完整任务</button>
-        <button class="danger sm" id="btn-hp-abort">终止任务</button>
+        <input type="number" id="hp-submit-tag" value="3" min="0" style="width:58px">
+        <span style="font-size:12px;color:var(--muted)">锅目标</span>
+        <select id="hp-submit-pot-target" style="width:118px"><option value="">自动最远空闲</option></select>
+        <button class="primary sm" id="btn-hp-submit">下锅任务</button>
+        <button class="warn sm" id="btn-hp-retrieve">取出任务</button>
+        <button class="danger sm" id="btn-hp-abort">终止</button>
       </div>
       <div class="logs mono" id="hp-logs" style="height:120px">等待 HotpotOS 任务反馈...</div>
     </section>
@@ -299,10 +300,13 @@
           <span class="hint">画面需同时看到两个 Tag，点击即自动测绘</span>
         </div>
       </div>
-      <button class="ok" id="btn-pt-survey" style="width:100%;margin-bottom:10px">同时识别两 Tag 并测绘保存该放置位置</button>
+      <div class="row" style="margin-bottom:10px;gap:8px">
+        <button class="ok" id="btn-pt-survey" style="flex:1">同时识别两 Tag 并测绘保存该放置位置</button>
+        <button class="sm" id="btn-pt-reset-occ" title="将全部锅位重置为空闲">清空锅位占用</button>
+      </div>
       <div class="scroll">
         <table>
-          <thead><tr><th>目标 ID</th><th>Tag 变换 &amp; Δxyz (mm)</th><th style="width:155px">操作</th></tr></thead>
+          <thead><tr><th>目标 ID / 状态</th><th>Tag 变换 &amp; Δxyz (mm)</th><th style="width:155px">操作</th></tr></thead>
           <tbody id="pot-target-tbody"></tbody>
         </table>
       </div>
@@ -321,6 +325,11 @@
           <label>DETECT 视角 2：看食材位 (food_view)</label>
           <select id="hp-food-view"><option value="">保持当前配置不变</option></select>
           <span class="hint mono" id="hp-food-deg">当前：—</span>
+        </div>
+        <div class="field">
+          <label>取出固定放置位 (serve_pose)</label>
+          <select id="hp-serve-pose"><option value="">保持当前配置不变（未设则回 home）</option></select>
+          <span class="hint mono" id="hp-serve-deg">当前：—</span>
         </div>
         <div class="field">
           <label>锅目标位置 ID (同步到 tag_to_release)</label>
@@ -525,6 +534,7 @@ $("btn-hp-save-cfg").onclick = async () => {
   const r = await post("/api/hotpotos/config", {
     pot_view_name: $("hp-pot-view").value,
     food_view_name: $("hp-food-view").value,
+    serve_pose_name: $("hp-serve-pose").value,
     pot_target_id: $("hp-pot-target").value,
     pot_tag_id: Number($("hp-pot-tag").value),
     food_tag_ids: foodTags,
@@ -534,10 +544,21 @@ $("btn-hp-save-cfg").onclick = async () => {
   toast(r.message, r.ok);
   refresh();
 };
+$("btn-pt-reset-occ").onclick = async () => {
+  const r = await post("/api/pot_slots/reset", {});
+  toast(r.message, r.ok);
+  refresh();
+};
 $("btn-hp-submit").onclick = async () => {
   const r = await post("/api/hotpotos/submit", {
     food_tag_id: Number($("hp-submit-tag").value),
     pot_target_id: $("hp-submit-pot-target").value,
+  });
+  toast(r.message, r.ok);
+};
+$("btn-hp-retrieve").onclick = async () => {
+  const r = await post("/api/hotpotos/retrieve", {
+    food_tag_id: Number($("hp-submit-tag").value),
   });
   toast(r.message, r.ok);
 };
@@ -566,15 +587,18 @@ function renderPoses(poses) {
   const curPlace = $("pk-place-pose").value;
   const curPotV = $("hp-pot-view").value;
   const curFoodV = $("hp-food-view").value;
+  const curServe = $("hp-serve-pose").value;
   const opts = poses.map((p) => `<option value="${p.name}">${p.name}</option>`).join("");
   $("goto-pose-select").innerHTML = opts;
   $("pk-place-pose").innerHTML = `<option value="">仅夹起抬升（不放下）</option>` + opts;
   $("hp-pot-view").innerHTML = `<option value="">保持当前配置不变</option>` + opts;
   $("hp-food-view").innerHTML = `<option value="">保持当前配置不变</option>` + opts;
+  $("hp-serve-pose").innerHTML = `<option value="">保持当前配置不变（未设则回 home）</option>` + opts;
   if (poses.some((p) => p.name === curGoto)) $("goto-pose-select").value = curGoto;
   if (poses.some((p) => p.name === curPlace)) $("pk-place-pose").value = curPlace;
   if (poses.some((p) => p.name === curPotV)) $("hp-pot-view").value = curPotV;
   if (poses.some((p) => p.name === curFoodV)) $("hp-food-view").value = curFoodV;
+  if (poses.some((p) => p.name === curServe)) $("hp-serve-pose").value = curServe;
 
   const tbody = $("pose-tbody");
   tbody.innerHTML = "";
@@ -630,18 +654,18 @@ function renderPoses(poses) {
 }
 
 let lastPotTargetsJson = "";
-function renderPotTargets(targets, activeId = "") {
-  const sig = JSON.stringify(targets) + "|" + activeId;
+function renderPotTargets(targets, activeId = "", occupied = {}) {
+  const sig = JSON.stringify(targets) + "|" + activeId + "|" + JSON.stringify(occupied);
   if (sig === lastPotTargetsJson) return;
   lastPotTargetsJson = sig;
 
   const curPk = $("pk-place-pot").value || activeId;
   const curHp = $("hp-pot-target").value || activeId;
-  const curSub = $("hp-submit-pot-target").value || activeId;
+  const curSub = $("hp-submit-pot-target").value;
   const opts = targets.map((t) => `<option value="${t.id}">${t.id} (tag${t.pot_tag_id}→${t.target_tag_id})</option>`).join("");
   $("pk-place-pot").innerHTML = `<option value="">不使用锅测绘目标</option>` + opts;
   $("hp-pot-target").innerHTML = `<option value="">保持当前 tag_to_release 不变</option>` + opts;
-  $("hp-submit-pot-target").innerHTML = `<option value="">用当前配置</option>` + opts;
+  $("hp-submit-pot-target").innerHTML = `<option value="">自动最远空闲</option>` + opts;
   if (targets.some((t) => t.id === curPk)) $("pk-place-pot").value = curPk;
   if (targets.some((t) => t.id === curHp)) $("hp-pot-target").value = curHp;
   if (targets.some((t) => t.id === curSub)) $("hp-submit-pot-target").value = curSub;
@@ -655,7 +679,11 @@ function renderPotTargets(targets, activeId = "") {
   targets.forEach((t) => {
     const tr = document.createElement("tr");
     const zNote = t.z_offset_m ? ` (+z=${(t.z_offset_m * 1000).toFixed(0)}mm)` : "";
-    tr.innerHTML = `<td class="mono"><b>${t.id}</b></td><td class="mono">tag${t.pot_tag_id}→${t.target_tag_id} | [${t.position_mm.join(", ")}]${zNote}</td>`;
+    const occTag = occupied[t.id];
+    const occBadge = occTag !== undefined
+      ? `<span class="pill err" style="margin-left:4px;font-size:10px">占用:tag${occTag}</span>`
+      : `<span class="pill ok" style="margin-left:4px;font-size:10px">空闲</span>`;
+    tr.innerHTML = `<td class="mono"><b>${t.id}</b>${occBadge}</td><td class="mono">tag${t.pot_tag_id}→${t.target_tag_id} | [${t.position_mm.join(", ")}]${zNote}</td>`;
     const td = document.createElement("td");
     td.className = "row";
     td.style.gap = "4px";
@@ -773,7 +801,7 @@ async function refresh() {
   }
 
   renderPoses(s.poses || []);
-  renderPotTargets(s.pot_targets || [], (s.config && s.config.active_pot_target_id) || "");
+  renderPotTargets(s.pot_targets || [], (s.config && s.config.active_pot_target_id) || "", s.pot_slots_occupied || {});
 
   // HotpotOS 联调状态刷新
   if (s.hotpotos) {
@@ -784,6 +812,9 @@ async function refresh() {
     if (cfg.exists) {
       $("hp-pot-deg").textContent = `当前：${(cfg.pot_view_joints_deg || []).join(", ")}°`;
       $("hp-food-deg").textContent = `当前：${(cfg.food_view_joints_deg || []).join(", ")}°`;
+      $("hp-serve-deg").textContent = (cfg.serve_pose_joints_deg && cfg.serve_pose_joints_deg.length)
+        ? `当前：${cfg.serve_pose_joints_deg.join(", ")}°`
+        : "当前：未设（默认回 home）";
       const activePt = cfg.active_pot_target_id ? ` [${cfg.active_pot_target_id}]` : "";
       $("hp-rel-mm").textContent = `当前释放偏置${activePt}：[${(cfg.tag_to_release_mm || []).join(", ")}] mm`;
       if (!window._hpCfgInit) {
