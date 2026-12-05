@@ -1,0 +1,581 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hotpotOS-backend 控制台</title>
+<style>
+  :root {
+    --bg: #0e1116; --panel: #161b22; --sub: #1c222b; --line: #28313d;
+    --fg: #e2e8f0; --muted: #8b98a8; --accent: #3b82f6;
+    --ok: #22c55e; --warn: #f59e0b; --err: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 13.5px/1.45 system-ui, "Noto Sans CJK SC", sans-serif; }
+  header {
+    padding: 12px 18px; border-bottom: 1px solid var(--line); background: var(--panel);
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  }
+  header h1 { font-size: 16px; margin: 0 8px 0 0; font-weight: 700; letter-spacing: .02em; }
+  .spacer { flex: 1; }
+  .pill { padding: 3px 10px; border-radius: 999px; font-size: 12px; border: 1px solid var(--line); color: var(--muted); }
+  .pill.ok { color: var(--ok); border-color: #1f5133; background: rgba(34,197,94,.08); }
+  .pill.warn { color: var(--warn); border-color: #6b4b13; background: rgba(245,158,11,.10); }
+  .pill.err { color: var(--err); border-color: #6b2222; background: rgba(239,68,68,.10); }
+  main { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(390px, 1fr); gap: 14px; padding: 14px; }
+  @media (max-width: 1000px) { main { grid-template-columns: 1fr; } }
+  .col { display: flex; flex-direction: column; gap: 14px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+  .card h2 { font-size: 13px; margin: 0 0 10px; color: var(--muted); font-weight: 600; display: flex; justify-content: space-between; align-items: center; }
+  #stream { width: 100%; border-radius: 6px; background: #000; display: block; min-height: 240px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
+  .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+  .field { display: flex; flex-direction: column; gap: 3px; }
+  .field label { font-size: 12px; color: var(--muted); }
+  .hint { font-size: 11px; color: #6e7b8b; }
+  input, select {
+    background: var(--sub); color: var(--fg); border: 1px solid var(--line);
+    border-radius: 6px; padding: 6px 8px; font-size: 13px; width: 100%;
+  }
+  input[type=range] { padding: 0; }
+  button {
+    background: #232c38; color: var(--fg); border: 1px solid var(--line);
+    border-radius: 7px; padding: 7px 12px; cursor: pointer; font-size: 12.5px; font-weight: 500;
+  }
+  button:hover { background: #2d3847; border-color: #3d4b5d; }
+  button.primary { background: #1d4ed8; border-color: #2563eb; color: #fff; }
+  button.primary:hover { background: #2563eb; }
+  button.ok { background: #15803d; border-color: #16a34a; color: #fff; }
+  button.ok:hover { background: #16a34a; }
+  button.warn { background: #92400e; border-color: #d97706; color: #fff; }
+  button.warn:hover { background: #b45309; }
+  button.danger { background: #991b1b; border-color: #dc2626; color: #fff; }
+  button.danger:hover { background: #b91c1c; }
+  button.sm { padding: 4px 8px; font-size: 11.5px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .kv { display: grid; grid-template-columns: 88px 1fr; gap: 4px 8px; font-size: 12.5px; margin-bottom: 10px; }
+  .kv div:nth-child(odd) { color: var(--muted); }
+  .tabs { display: flex; gap: 6px; margin-bottom: 12px; border-bottom: 1px solid var(--line); padding-bottom: 8px; }
+  .tab { background: transparent; border: 1px solid transparent; color: var(--muted); }
+  .tab.active { background: #1f2a38; border-color: #33455b; color: #fff; }
+  .pane { display: none; }
+  .pane.active { display: block; }
+  #toast { min-height: 20px; font-size: 12.5px; margin-top: 8px; }
+  #toast.ok { color: var(--ok); } #toast.err { color: var(--err); }
+  .logs {
+    background: #0b0e12; border: 1px solid var(--line); border-radius: 6px; padding: 8px;
+    height: 150px; overflow: auto; font-size: 12px; white-space: pre-wrap; color: #b7c4d4;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 6px 5px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th { color: var(--muted); font-weight: 500; }
+  .scroll { max-height: 240px; overflow: auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>hotpotOS-backend</h1>
+  <span class="pill" id="p-img">视频 —</span>
+  <span class="pill" id="p-det">检测 —</span>
+  <span class="pill" id="p-arm">机械臂 —</span>
+  <span class="pill" id="p-mode">模式 —</span>
+  <span class="pill" id="p-state">状态 —</span>
+  <span class="spacer"></span>
+  <span class="pill" id="p-task">空闲</span>
+</header>
+
+<main>
+  <!-- 左栏：实时视频 + 任务日志 -->
+  <div class="col">
+    <section class="card">
+      <h2>实时画面（叠加标签框 / 3D 坐标轴 / 基座坐标）<span class="mono" id="det-summary">无目标</span></h2>
+      <img id="stream" src="/stream.mjpg" alt="camera stream">
+      <div id="toast"></div>
+    </section>
+
+    <section class="card">
+      <h2>HotpotOS 完整任务监视（/hotpotos/task/feedback）
+        <span class="pill" id="p-hp-online">Task Manager 离线</span>
+      </h2>
+      <div class="kv">
+        <div>当前状态</div><div class="mono" id="hp-status">暂无任务</div>
+        <div>FSM 阶段</div><div class="mono" id="hp-stage">—</div>
+        <div>消息 / 错误</div><div class="mono" id="hp-msg">—</div>
+      </div>
+      <div class="row" style="margin-bottom:8px">
+        <span style="font-size:12px;color:var(--muted)">测试下单标签 ID</span>
+        <input type="number" id="hp-submit-tag" value="3" min="0" style="width:72px">
+        <button class="primary sm" id="btn-hp-submit">下发 HotpotOS 完整任务</button>
+        <button class="danger sm" id="btn-hp-abort">终止 HotpotOS 任务</button>
+      </div>
+      <div class="logs mono" id="hp-logs" style="height:120px">等待 HotpotOS 任务反馈...</div>
+    </section>
+
+    <section class="card">
+      <h2>本地调试日志 <button class="sm danger" id="btn-cancel-task">中断当前动作</button></h2>
+      <div class="logs mono" id="task-logs">等待指令...</div>
+    </section>
+  </div>
+
+  <!-- 右栏：机械臂状态控制 + 任务执行 + 静态位置管理 -->
+  <div class="col">
+    <!-- 1. 机械臂状态与控制 -->
+    <section class="card">
+      <h2>1. 机械臂状态与控制</h2>
+      <div class="kv">
+        <div>控制模式</div><div class="mono" id="v-mode">—</div>
+        <div>臂状态</div><div class="mono" id="v-status">—</div>
+        <div>电机 / 夹爪</div><div class="mono" id="v-extra">—</div>
+        <div>关节 (°)</div><div class="mono" id="v-joints">—</div>
+        <div>法兰 (mm)</div><div class="mono" id="v-flange">—</div>
+      </div>
+
+      <div class="row" style="margin-bottom:10px">
+        <span style="font-size:12px;color:var(--muted)">速度比例 (%)</span>
+        <input type="range" id="speed-range" min="1" max="50" value="15" style="flex:1">
+        <input type="number" id="speed-num" min="1" max="50" value="15" style="width:64px">
+        <button class="sm" id="btn-set-speed">应用速度</button>
+      </div>
+
+      <div class="row">
+        <button class="ok" id="btn-enable">使能 (CAN)</button>
+        <button id="btn-clear">清除错误</button>
+        <button class="warn" id="btn-teach">进入示教 (TEACHING)</button>
+        <button class="danger" id="btn-safe-stop">安全停机 (锁位)</button>
+        <button class="sm" id="btn-disable" title="会松抱闸，请先手扶机械臂">手扶失能</button>
+      </div>
+    </section>
+
+    <!-- 2. 启动任务 -->
+    <section class="card">
+      <h2>2. 任务控制</h2>
+      <div class="tabs">
+        <button class="tab active" data-tab="pick">夹持一次</button>
+        <button class="tab" data-tab="grip">调整夹爪</button>
+        <button class="tab" data-tab="goto">回到位置 (直达)</button>
+      </div>
+
+      <!-- Tab A: 夹持一次 -->
+      <div class="pane active" id="pane-pick">
+        <div class="grid2" style="margin-bottom:10px">
+          <div class="field">
+            <label>目标标签 ID</label>
+            <input type="number" id="pk-tag" value="3" min="0" step="1">
+            <span class="hint">要识别并夹取的 AprilTag 编号</span>
+          </div>
+          <div class="field">
+            <label>夹起后放到（可选）</label>
+            <select id="pk-place-pose"><option value="">仅夹起抬升（不放下）</option></select>
+            <span class="hint">选定命名位置则自动移去放下</span>
+          </div>
+          <div class="field">
+            <label>抓取高度偏置 grasp-z (米)</label>
+            <input type="number" id="pk-grasp-z" value="0.03" step="0.005">
+            <span class="hint">下探抓点相对标签中心的 Z 高度（默认 0.03m）</span>
+          </div>
+          <div class="field">
+            <label>预抓取悬停偏置 pre-z (米)</label>
+            <input type="number" id="pk-pre-z" value="0.02" step="0.005">
+            <span class="hint">到达时在抓点上方多高悬停（默认 0.02m）</span>
+          </div>
+          <div class="field">
+            <label>放下高度偏置 place-z (米)</label>
+            <input type="number" id="pk-place-z" value="0.02" step="0.005">
+            <span class="hint">到放置位后向下探出多少米再松爪</span>
+          </div>
+          <div class="field">
+            <label>夹爪张开 / 闭合 (mm)</label>
+            <div class="row" style="gap:6px">
+              <input type="number" id="pk-open" value="75" min="0" max="80" style="width:48%">
+              <input type="number" id="pk-close" value="10" min="0" max="80" style="width:48%">
+            </div>
+            <span class="hint">左：抓取前张开宽度，右：夹紧宽度</span>
+          </div>
+        </div>
+
+        <div class="field" style="margin-bottom:10px">
+          <label>末端姿态偏置（横滚 Roll / 俯仰 Pitch / 偏航 Yaw，单位：度）</label>
+          <div class="grid3">
+            <input type="number" id="pk-roll" value="180" step="5" title="Roll (°)">
+            <input type="number" id="pk-pitch" value="0" step="5" title="Pitch (°)">
+            <input type="number" id="pk-yaw" value="-90" step="5" title="Yaw (°)">
+          </div>
+          <span class="hint">默认 180 / 0 / -90 表示指尖竖直向下对准右侧目标，可按需微调</span>
+        </div>
+
+        <button class="primary" id="btn-run-pick" style="width:100%">启动「夹持一次」任务</button>
+      </div>
+
+      <!-- Tab B: 调整夹爪 -->
+      <div class="pane" id="pane-grip">
+        <div class="field" style="margin-bottom:10px">
+          <label>目标夹爪开口宽度：<span class="mono" id="grip-val-lbl">75</span> mm（范围 0 ~ 80 mm）</label>
+          <div class="row">
+            <input type="range" id="grip-range" min="0" max="80" value="75" style="flex:1">
+            <input type="number" id="grip-num" min="0" max="80" value="75" style="width:72px">
+          </div>
+        </div>
+        <div class="row">
+          <button class="primary" id="btn-run-grip">执行夹爪开合</button>
+          <button class="sm" onclick="setGrip(75)">全开 75mm</button>
+          <button class="sm" onclick="setGrip(40)">半开 40mm</button>
+          <button class="sm" onclick="setGrip(10)">闭合 10mm</button>
+        </div>
+      </div>
+
+      <!-- Tab C: 回到某个位置（直达不走 MoveIt） -->
+      <div class="pane" id="pane-goto">
+        <div class="field" style="margin-bottom:10px">
+          <label>选择已保存的静态位置（直接关节空间过去，不走 MoveIt）</label>
+          <select id="goto-pose-select"></select>
+        </div>
+        <button class="primary" id="btn-run-goto" style="width:100%">直达该位置</button>
+      </div>
+    </section>
+
+    <!-- 4. HotpotOS DETECT 双视角配置 -->
+    <section class="card">
+      <h2>4. HotpotOS DETECT 双视角与联调配置</h2>
+      <div class="grid2" style="margin-bottom:8px">
+        <div class="field">
+          <label>DETECT 视角 1：看锅位 (pot_view)</label>
+          <select id="hp-pot-view"><option value="">保持当前配置不变</option></select>
+          <span class="hint mono" id="hp-pot-deg">当前：—</span>
+        </div>
+        <div class="field">
+          <label>DETECT 视角 2：看食材位 (food_view)</label>
+          <select id="hp-food-view"><option value="">保持当前配置不变</option></select>
+          <span class="hint mono" id="hp-food-deg">当前：—</span>
+        </div>
+        <div class="field">
+          <label>锅标签 ID (pot_tag_id)</label>
+          <input type="number" id="hp-pot-tag" value="5" min="0">
+        </div>
+        <div class="field">
+          <label>允许食材标签 (逗号分隔)</label>
+          <input type="text" id="hp-food-tags" placeholder="如：3, 7">
+        </div>
+        <div class="field">
+          <label>抬升安全净空 clearance (米)</label>
+          <input type="number" id="hp-clearance" value="0.12" step="0.01">
+        </div>
+        <div class="field">
+          <label>规划速度比例 (0.05 ~ 0.5)</label>
+          <input type="number" id="hp-spd" value="0.3" step="0.05" min="0.05" max="0.5">
+        </div>
+      </div>
+      <button class="ok" id="btn-hp-save-cfg" style="width:100%">保存双视角并同步到 HotpotOS (planner_real.yaml)</button>
+    </section>
+
+    <!-- 3. 静态位置管理 -->
+    <section class="card">
+      <h2>3. 静态位置管理（持久化保存）</h2>
+      <div class="row" style="margin-bottom:10px">
+        <input type="text" id="new-pose-name" placeholder="输入新位置名称（如：看锅位 / 放菜位）" style="flex:1">
+        <button class="ok" id="btn-save-cur">保存当前位置</button>
+      </div>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>名称</th><th>关节角 (°)</th><th style="width:148px">操作</th></tr></thead>
+          <tbody id="pose-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+async function post(path, body = {}) {
+  const r = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return await r.json();
+}
+function toast(msg, ok = true) {
+  $("toast").textContent = msg;
+  $("toast").className = ok ? "ok" : "err";
+}
+
+// Tabs
+document.querySelectorAll(".tab").forEach((btn) => {
+  btn.onclick = () => {
+    document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll(".pane").forEach((p) => p.classList.remove("active"));
+    btn.classList.add("active");
+    $("pane-" + btn.dataset.tab).classList.add("active");
+  };
+});
+
+// Speed sync
+$("speed-range").oninput = () => { $("speed-num").value = $("speed-range").value; };
+$("speed-num").oninput = () => { $("speed-range").value = $("speed-num").value; };
+$("grip-range").oninput = () => { $("grip-num").value = $("grip-range").value; $("grip-val-lbl").textContent = $("grip-range").value; };
+$("grip-num").oninput = () => { $("grip-range").value = $("grip-num").value; $("grip-val-lbl").textContent = $("grip-num").value; };
+window.setGrip = (mm) => { $("grip-range").value = mm; $("grip-num").value = mm; $("grip-val-lbl").textContent = mm; };
+
+// Arm controls
+$("btn-set-speed").onclick = async () => {
+  const r = await post("/api/arm/speed", { speed_pct: Number($("speed-num").value) });
+  toast(r.message, r.ok);
+};
+$("btn-enable").onclick = async () => {
+  const r = await post("/api/arm/enable", { speed_pct: Number($("speed-num").value) });
+  toast(r.message, r.ok);
+  refresh();
+};
+$("btn-clear").onclick = async () => {
+  const r = await post("/api/arm/clear_error");
+  toast(r.message, r.ok);
+  refresh();
+};
+$("btn-teach").onclick = async () => {
+  const r = await post("/api/arm/teaching");
+  toast(r.message, r.ok);
+  refresh();
+};
+$("btn-safe-stop").onclick = async () => {
+  const r = await post("/api/arm/safe_stop");
+  toast(r.message, r.ok);
+  refresh();
+};
+$("btn-cancel-task").onclick = async () => {
+  const r = await post("/api/task/cancel");
+  toast(r.message, r.ok);
+  refresh();
+};
+$("btn-disable").onclick = async () => {
+  if (!confirm("警告：失能会松开电机抱闸！请先用手扶住机械臂末端，确认失能？")) return;
+  const r = await post("/api/arm/disable");
+  toast(r.message, r.ok);
+  refresh();
+};
+
+// Tasks
+$("btn-run-pick").onclick = async () => {
+  const r = await post("/api/task/pick", {
+    tag_id: Number($("pk-tag").value),
+    grasp_z_m: Number($("pk-grasp-z").value),
+    pre_z_m: Number($("pk-pre-z").value),
+    place_z_m: Number($("pk-place-z").value),
+    place_pose: $("pk-place-pose").value,
+    roll_deg: Number($("pk-roll").value),
+    pitch_deg: Number($("pk-pitch").value),
+    yaw_deg: Number($("pk-yaw").value),
+    open_mm: Number($("pk-open").value),
+    close_mm: Number($("pk-close").value),
+    speed_pct: Number($("speed-num").value),
+  });
+  toast(r.message, r.ok);
+  refresh();
+};
+$("btn-run-grip").onclick = async () => {
+  const r = await post("/api/task/gripper", { width_mm: Number($("grip-num").value), effort: 0.6 });
+  toast(r.message, r.ok);
+  refresh();
+};
+$("btn-run-goto").onclick = async () => {
+  const name = $("goto-pose-select").value;
+  if (!name) return toast("请先选择一个位置", false);
+  const r = await post("/api/task/goto_pose", { name, speed_pct: Number($("speed-num").value) });
+  toast(r.message, r.ok);
+  refresh();
+};
+
+// HotpotOS 联调操作
+$("btn-hp-save-cfg").onclick = async () => {
+  const tagsRaw = $("hp-food-tags").value.trim();
+  const foodTags = tagsRaw ? tagsRaw.split(",").map((x) => Number(x.trim())).filter((x) => Number.isInteger(x) && x >= 0) : [];
+  const r = await post("/api/hotpotos/config", {
+    pot_view_name: $("hp-pot-view").value,
+    food_view_name: $("hp-food-view").value,
+    pot_tag_id: Number($("hp-pot-tag").value),
+    food_tag_ids: foodTags,
+    clearance_m: Number($("hp-clearance").value),
+    speed_ratio: Number($("hp-spd").value),
+  });
+  toast(r.message, r.ok);
+  refresh();
+};
+$("btn-hp-submit").onclick = async () => {
+  const r = await post("/api/hotpotos/submit", { food_tag_id: Number($("hp-submit-tag").value) });
+  toast(r.message, r.ok);
+};
+$("btn-hp-abort").onclick = async () => {
+  const r = await post("/api/hotpotos/abort");
+  toast(r.message, r.ok);
+};
+
+// Poses
+$("btn-save-cur").onclick = async () => {
+  const name = $("new-pose-name").value.trim();
+  if (!name) return toast("请输入位置名称", false);
+  const r = await post("/api/poses/save_current", { name });
+  toast(r.message, r.ok);
+  if (r.ok) $("new-pose-name").value = "";
+  refresh(true);
+};
+
+let lastPosesJson = "";
+function renderPoses(poses) {
+  const sig = JSON.stringify(poses);
+  if (sig === lastPosesJson) return;
+  lastPosesJson = sig;
+
+  const curGoto = $("goto-pose-select").value;
+  const curPlace = $("pk-place-pose").value;
+  const curPotV = $("hp-pot-view").value;
+  const curFoodV = $("hp-food-view").value;
+  const opts = poses.map((p) => `<option value="${p.name}">${p.name}</option>`).join("");
+  $("goto-pose-select").innerHTML = opts;
+  $("pk-place-pose").innerHTML = `<option value="">仅夹起抬升（不放下）</option>` + opts;
+  $("hp-pot-view").innerHTML = `<option value="">保持当前配置不变</option>` + opts;
+  $("hp-food-view").innerHTML = `<option value="">保持当前配置不变</option>` + opts;
+  if (poses.some((p) => p.name === curGoto)) $("goto-pose-select").value = curGoto;
+  if (poses.some((p) => p.name === curPlace)) $("pk-place-pose").value = curPlace;
+  if (poses.some((p) => p.name === curPotV)) $("hp-pot-view").value = curPotV;
+  if (poses.some((p) => p.name === curFoodV)) $("hp-food-view").value = curFoodV;
+
+  const tbody = $("pose-tbody");
+  tbody.innerHTML = "";
+  poses.forEach((p) => {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td class="mono"><b>${p.name}</b></td><td class="mono">${p.joints_deg.join(", ")}</td>`;
+    const td = document.createElement("td");
+    td.className = "row";
+    td.style.gap = "4px";
+
+    const bGo = document.createElement("button");
+    bGo.className = "sm primary"; bGo.textContent = "直达";
+    bGo.onclick = async () => {
+      const r = await post("/api/task/goto_pose", { name: p.name, speed_pct: Number($("speed-num").value) });
+      toast(r.message, r.ok);
+    };
+
+    const bRen = document.createElement("button");
+    bRen.className = "sm"; bRen.textContent = "改名";
+    bRen.onclick = async () => {
+      const nn = prompt(`将位置「${p.name}」改名为：`, p.name);
+      if (!nn || nn.trim() === p.name) return;
+      const r = await post("/api/poses/update", { name: p.name, new_name: nn.trim() });
+      toast(r.message, r.ok);
+      refresh(true);
+    };
+
+    const bEdit = document.createElement("button");
+    bEdit.className = "sm"; bEdit.textContent = "编辑";
+    bEdit.onclick = async () => {
+      const raw = prompt(`编辑「${p.name}」的 6 轴角度 (度，逗号分隔)：`, p.joints_deg.join(", "));
+      if (!raw) return;
+      const arr = raw.split(",").map((x) => Number(x.trim()));
+      if (arr.length !== 6 || arr.some((x) => !Number.isFinite(x))) return toast("请输入 6 个合法数字", false);
+      const r = await post("/api/poses/update", { name: p.name, joints_deg: arr });
+      toast(r.message, r.ok);
+      refresh(true);
+    };
+
+    const bDel = document.createElement("button");
+    bDel.className = "sm danger"; bDel.textContent = "删";
+    bDel.onclick = async () => {
+      if (!confirm(`确认删除位置「${p.name}」？`)) return;
+      const r = await post("/api/poses/delete", { name: p.name });
+      toast(r.message, r.ok);
+      refresh(true);
+    };
+
+    td.append(bGo, bRen, bEdit, bDel);
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+  });
+}
+
+let speedInit = false;
+async function refresh() {
+  let s;
+  try {
+    s = await (await fetch("/api/state")).json();
+  } catch (e) {
+    return;
+  }
+
+  $("p-img").textContent = s.image_ok ? "视频 ●" : "视频 —";
+  $("p-img").className = "pill " + (s.image_ok ? "ok" : "err");
+  $("p-det").textContent = s.detect_ready ? "检测 ●" : "检测 —";
+  $("p-det").className = "pill " + (s.detect_ready ? "ok" : "err");
+
+  const a = s.arm;
+  $("p-arm").textContent = a.connected ? `CAN (${a.can}) ●` : "CAN 断开";
+  $("p-arm").className = "pill " + (a.connected ? "ok" : "err");
+  $("p-mode").textContent = a.ctrl_mode_name;
+  $("p-mode").className = "pill " + (a.ctrl_mode === 1 ? "ok" : (a.ctrl_mode === 2 ? "warn" : "err"));
+  $("p-state").textContent = a.arm_status_name;
+  $("p-state").className = "pill " + (a.arm_status === 0 ? "ok" : "err");
+
+  $("v-mode").textContent = `${a.ctrl_mode_name} | 速度 ${a.speed_pct}%`;
+  $("v-status").textContent = a.arm_status_name;
+  $("v-status").style.color = a.arm_status === 0 ? "#22c55e" : "#ef4444";
+  $("v-extra").textContent = `使能 ${a.enabled_count}/6 | 夹爪 ${a.gripper_mm} mm`;
+  $("v-joints").textContent = a.joints_deg.length ? a.joints_deg.join(", ") : "—";
+  $("v-flange").textContent = a.flange_xyz_mm.length ? `xyz=[${a.flange_xyz_mm.join(", ")}] rpy=[${a.flange_rpy_deg.join(", ")}]` : "—";
+
+  if (!speedInit && a.speed_pct) {
+    $("speed-range").value = a.speed_pct;
+    $("speed-num").value = a.speed_pct;
+    speedInit = true;
+  }
+
+  const dets = s.detections || [];
+  $("det-summary").textContent = dets.length
+    ? dets.map((d) => `tag${d.id}: z=${d.cam_mm[2]}mm`).join(" | ")
+    : "无目标";
+
+  const t = s.task;
+  $("p-task").textContent = t.running ? `运行中：${t.stage}` : t.stage;
+  $("p-task").className = "pill " + (t.running ? "warn" : (t.ok ? "ok" : "err"));
+  if (t.logs && t.logs.length) {
+    $("task-logs").textContent = t.logs.join("\n");
+    $("task-logs").scrollTop = $("task-logs").scrollHeight;
+  }
+
+  renderPoses(s.poses || []);
+
+  // HotpotOS 联调状态刷新
+  if (s.hotpotos) {
+    const hp = s.hotpotos;
+    $("p-hp-online").textContent = hp.task_manager_online ? "Task Manager 在线 ●" : "Task Manager 离线";
+    $("p-hp-online").className = "pill " + (hp.task_manager_online ? "ok" : "warn");
+    const cfg = hp.config || {};
+    if (cfg.exists) {
+      $("hp-pot-deg").textContent = `当前：${(cfg.pot_view_joints_deg || []).join(", ")}°`;
+      $("hp-food-deg").textContent = `当前：${(cfg.food_view_joints_deg || []).join(", ")}°`;
+      if (!window._hpCfgInit) {
+        $("hp-pot-tag").value = cfg.pot_tag_id ?? 5;
+        $("hp-food-tags").value = (cfg.food_tag_ids || []).join(", ");
+        $("hp-clearance").value = cfg.clearance_m ?? 0.12;
+        $("hp-spd").value = cfg.speed_ratio ?? 0.3;
+        window._hpCfgInit = true;
+      }
+    }
+    const cur = hp.current;
+    if (cur) {
+      $("hp-status").textContent = `${cur.status || "-"} (tag=${cur.food_tag_id ?? "-"}, #${String(cur.task_id || "").slice(0, 8)})`;
+      $("hp-status").style.color = cur.status === "succeeded" ? "#22c55e" : (cur.status === "failed" || cur.status === "rejected" ? "#ef4444" : "#f59e0b");
+      $("hp-stage").textContent = (cur.stage || "-") + (cur.sub_stage ? ` / ${cur.sub_stage}` : "") + (cur.fsm_state ? ` [${cur.fsm_state}]` : "");
+      $("hp-msg").textContent = (cur.error_code ? `[${cur.error_code}] ` : "") + (cur.message || "—");
+    }
+    if (hp.history && hp.history.length) {
+      $("hp-logs").textContent = hp.history.join("\n");
+      $("hp-logs").scrollTop = $("hp-logs").scrollHeight;
+    }
+  }
+}
+
+setInterval(refresh, 500);
+refresh();
+</script>
+</body>
+</html>

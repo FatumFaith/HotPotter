@@ -43,11 +43,34 @@ from geometry_msgs.msg import PoseStamped
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import HistoryPolicy, QoSProfile
+from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CameraInfo, Image, JointState
+from std_msgs.msg import String
+from std_srvs.srv import SetBool, Trigger
 
 from hotpotter_msgs.msg import DetectionArray
 from hotpotter_msgs.srv import Detect
+
+CTRL_MODE_NAMES = {
+    0x00: "STANDBY",
+    0x01: "CAN_CTRL",
+    0x02: "TEACHING",
+    0x03: "ETHERNET",
+    0x04: "WIFI",
+    0x07: "OFFLINE_TRAJ",
+}
+ARM_STATUS_NAMES = {
+    0x00: "NORMAL",
+    0x01: "EMERGENCY_STOP",
+    0x02: "NO_SOLUTION",
+    0x03: "SINGULARITY",
+    0x04: "TARGET_EXCEED_LIMIT",
+    0x05: "JOINT_COMM_ERR",
+    0x06: "JOINT_BRAKE_NOT_OPEN",
+    0x07: "COLLISION",
+    0x08: "TEACH_OVERSPEED",
+    0x09: "JOINT_STATUS_ABNORMAL",
+}
 
 METHODS = {
     "Tsai-Lenz": cv2.CALIB_HAND_EYE_TSAI,
@@ -224,6 +247,7 @@ class CalibWeb(Node):
         self._joints: list[float] = []
         self._hist: deque = deque(maxlen=3000)  # (stamp, T_flange, joints)
         self._flange: dict | None = None
+        self._arm_status: dict | None = None
         self._last_det: dict | None = None  # 最近一次服务调用的结果
         self._detect_calls = 0
         self._K = None
@@ -231,7 +255,11 @@ class CalibWeb(Node):
 
         self.bridge = CvBridge()
         group = ReentrantCallbackGroup()
-        img_qos = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=1)
+        img_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+        )
         self.create_subscription(
             Image, str(self.get_parameter("image_topic").value), self._on_image, img_qos, callback_group=group
         )
@@ -254,6 +282,11 @@ class CalibWeb(Node):
             CameraInfo, str(self.get_parameter("camera_info_topic").value), self._on_info,
             10, callback_group=group,
         )
+        self.create_subscription(String, "/arm/status", self._on_arm_status, 10, callback_group=group)
+        self.arm_enable_cli = self.create_client(SetBool, "/arm/enable", callback_group=group)
+        self.arm_recover_cli = self.create_client(Trigger, "/arm/recover", callback_group=group)
+        self.arm_stop_cli = self.create_client(Trigger, "/control/stop", callback_group=group)
+        self.bridge_stop_cli = self.create_client(Trigger, "/arm/stop", callback_group=group)
         if self.preview_hz > 0:
             self.create_timer(1.0 / self.preview_hz, self._preview_tick, callback_group=group)
 
@@ -284,6 +317,70 @@ class CalibWeb(Node):
         if len(msg.position) >= 6:
             with self._lock:
                 self._joints = [float(v) for v in msg.position[:6]]
+
+    def _on_arm_status(self, msg: String) -> None:
+        try:
+            raw = json.loads(msg.data)
+        except Exception:
+            return
+        cm = int(raw.get("ctrl_mode", 0xFF))
+        ast = int(raw.get("arm_status", 0xFF))
+        en = raw.get("enabled") or []
+        jdeg = raw.get("joints_deg") or []
+        warns = []
+        if len(jdeg) >= 3:
+            if jdeg[1] < 0.0:
+                warns.append(f"J2={jdeg[1]:.1f}° < 0° (越限)")
+            if jdeg[2] > 0.0:
+                warns.append(f"J3={jdeg[2]:.1f}° > 0° (越限)")
+        parsed = {
+            "can": raw.get("can", ""),
+            "execute_real": bool(raw.get("execute_real", False)),
+            "busy": bool(raw.get("busy", False)),
+            "estop": bool(raw.get("estop", False)),
+            "ctrl_mode": cm,
+            "ctrl_mode_name": CTRL_MODE_NAMES.get(cm, f"0x{cm:02x}"),
+            "arm_status": ast,
+            "arm_status_name": ARM_STATUS_NAMES.get(ast, f"0x{ast:02x}"),
+            "enabled_count": sum(1 for x in en if x),
+            "enabled_total": len(en) or 6,
+            "gripper_mm": raw.get("gripper_mm"),
+            "limit_warnings": warns,
+        }
+        with self._lock:
+            self._arm_status = parsed
+
+    def _call_trigger(self, cli, name: str, timeout_s: float = 3.0) -> tuple[bool, str]:
+        if not cli.service_is_ready():
+            return False, f"{name} 服务未就绪"
+        fut = cli.call_async(Trigger.Request())
+        dl = time.monotonic() + timeout_s
+        while not fut.done():
+            if time.monotonic() > dl:
+                return False, f"{name} 超时"
+            time.sleep(0.01)
+        res = fut.result()
+        return bool(res.success), str(res.message)
+
+    def arm_recover(self) -> tuple[bool, str]:
+        return self._call_trigger(self.arm_recover_cli, "/arm/recover", 4.0)
+
+    def arm_enable(self, enable: bool = True) -> tuple[bool, str]:
+        if not self.arm_enable_cli.service_is_ready():
+            return False, "/arm/enable 服务未就绪"
+        fut = self.arm_enable_cli.call_async(SetBool.Request(data=bool(enable)))
+        dl = time.monotonic() + 5.0
+        while not fut.done():
+            if time.monotonic() > dl:
+                return False, "/arm/enable 超时"
+            time.sleep(0.01)
+        res = fut.result()
+        return bool(res.success), str(res.message)
+
+    def arm_stop(self) -> tuple[bool, str]:
+        if self.arm_stop_cli.service_is_ready():
+            return self._call_trigger(self.arm_stop_cli, "/control/stop", 2.0)
+        return self._call_trigger(self.bridge_stop_cli, "/arm/stop", 2.0)
 
     def _on_flange(self, msg: PoseStamped) -> None:
         p, q = msg.pose.position, msg.pose.orientation
@@ -581,6 +678,7 @@ class CalibWeb(Node):
             det = self._last_det
             joints = list(self._joints)
             flange = dict(self._flange) if self._flange else None
+            arm_status = dict(self._arm_status) if self._arm_status else None
             has_img = self._jpeg is not None
             n_frames = len(self._frames)
             n_hist = len(self._hist)
@@ -606,6 +704,7 @@ class CalibWeb(Node):
             "flange": None
             if flange is None
             else {"xyz_mm": flange["xyz_mm"], "rpy_deg": flange["rpy_deg"]},
+            "arm_status": arm_status,
             "calibration": self.calibration,
         }
 
@@ -702,6 +801,15 @@ class Handler(BaseHTTPRequestHandler):
             self.node.samples.clear()
             self.node.calibration = None
             return self._json({"ok": True, "message": "会话已清空"})
+        if url.path == "/api/arm/recover":
+            ok, msg = self.node.arm_recover()
+            return self._json({"ok": ok, "message": msg}, 200 if ok else 400)
+        if url.path == "/api/arm/enable":
+            ok, msg = self.node.arm_enable(True)
+            return self._json({"ok": ok, "message": msg}, 200 if ok else 400)
+        if url.path == "/api/arm/stop":
+            ok, msg = self.node.arm_stop()
+            return self._json({"ok": ok, "message": msg}, 200 if ok else 400)
         self.send_error(404)
 
     def log_message(self, fmt, *args):

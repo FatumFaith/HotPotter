@@ -1,0 +1,10 @@
+# 夹爪开合动作（支持中途 Cancel 与实时 Feedback）
+float64 width_m          # 目标开口宽度 0.0 ~ 0.08 m
+float64 effort           # 归一化力矩 0.0 ~ 1.0
+---
+bool success
+float64 actual_width_m
+string message
+---
+float64 current_width_m
+float64 elapsed_sec

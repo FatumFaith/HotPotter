@@ -41,7 +41,7 @@ from geometry_msgs.msg import PoseStamped, TransformStamped
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import HistoryPolicy, QoSProfile
+from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CameraInfo, Image
 from tf2_ros import TransformBroadcaster
 
@@ -225,7 +225,11 @@ class DetectorNode(Node):
 
         sub_group = ReentrantCallbackGroup()
         srv_group = MutuallyExclusiveCallbackGroup()
-        img_qos = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=1)
+        img_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+        )
         self.create_subscription(CameraInfo, self.info_topic, self._on_info, 10, callback_group=sub_group)
         self.create_subscription(Image, self.image_topic, self._on_image, img_qos, callback_group=sub_group)
         if self.use_depth_check:
@@ -292,6 +296,8 @@ class DetectorNode(Node):
             self.get_logger().warn(f"图像转换失败：{exc}", throttle_duration_sec=5.0)
             return
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        with self._lock:
+            self._frame = (_stamp_sec(msg.header.stamp), msg, gray)
         depth_img = self._get_matched_depth(_stamp_sec(msg.header.stamp), gray.shape[:2])
         arr = self._detect_single(gray, msg.header, depth_img)
 

@@ -1,0 +1,1328 @@
+#!/usr/bin/env python3
+"""hotpotOS-backend: 一体化机械臂状态控制、视觉任务执行、静态点位管理与 Web 调试后端。
+
+设计原则：
+  1. 单一 CAN 入口（直接通过 piper_sdk 控制，不依赖 MoveIt 2，零复杂启动参数）。
+  2. 退出绝不发送 EmergencyStop(0x01)，彻底避免“停止代码就进 ERROR”。
+  3. 回命名点位、夹爪开合、视觉抓取全部直达 PiPER 固件（JointCtrl / EndPoseCtrl / GripperCtrl）。
+  4. 完整移除标定（calib）相关功能，保留干净的视频流 + 检测框 + 3D 坐标轴监视。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import signal
+import subprocess
+import threading
+import time
+import uuid
+from collections import deque
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+import cv2
+import numpy as np
+import rclpy
+import yaml
+from cv_bridge import CvBridge
+from geometry_msgs.msg import PoseStamped
+from rclpy.action import ActionServer, CancelResponse, GoalResponse
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import CameraInfo, Image, JointState
+from std_msgs.msg import String
+from std_srvs.srv import Trigger
+
+from hotpotter_msgs.action import ExecuteWaypoints, GoHome, Gripper, MoveJoints
+from hotpotter_msgs.msg import DetectionArray
+from hotpotter_msgs.srv import Detect, GripperCmd, Transform
+from piper_sdk import C_PiperInterface_V2
+
+DEG1000_TO_RAD = math.pi / 180000.0
+RAD_TO_DEG1000 = 180000.0 / math.pi
+UM_TO_M = 1e-6
+M_TO_UM = 1e6
+
+ARM_JOINTS = ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6"]
+TCP_Z_OFFSET_M = 0.1425  # URDF 中 link6(flange) -> tcp_link(指尖) 的固定偏移
+
+CTRL_MODE_NAMES = {
+    0x00: "待机 (STANDBY)",
+    0x01: "CAN 控制 (CAN_CTRL)",
+    0x02: "拖动示教 (TEACHING)",
+    0x03: "以太网 (ETHERNET)",
+    0x04: "Wi-Fi",
+    0x07: "离线轨迹",
+}
+ARM_STATUS_NAMES = {
+    0x00: "正常 (NORMAL)",
+    0x01: "急停锁定 (EMERGENCY_STOP)",
+    0x02: "无逆解 (NO_SOLUTION)",
+    0x03: "奇异点 (SINGULARITY)",
+    0x04: "目标超限 (TARGET_EXCEED_LIMIT)",
+    0x05: "关节通信异常",
+    0x06: "抱闸未开",
+    0x07: "碰撞保护 (COLLISION)",
+    0x08: "示教超速",
+    0x09: "关节状态异常",
+}
+
+
+# ----------------------------------------------------------------------
+# 几何变换工具
+# ----------------------------------------------------------------------
+def rpy_rad_to_rot(r: float, p: float, y: float) -> np.ndarray:
+    """外旋 XYZ：R = Rz(y) · Ry(p) · Rx(r)，与 piper_sdk RX/RY/RZ 一致。"""
+    cr, sr = math.cos(r), math.sin(r)
+    cp, sp = math.cos(p), math.sin(p)
+    cy, sy = math.cos(y), math.sin(y)
+    return np.array(
+        [
+            [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+            [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+            [-sp, cp * sr, cp * cr],
+        ],
+        dtype=np.float64,
+    )
+
+
+def rot_to_rpy_rad(R: np.ndarray) -> tuple[float, float, float]:
+    sy = math.hypot(float(R[0, 0]), float(R[1, 0]))
+    if sy > 1e-6:
+        rx = math.atan2(float(R[2, 1]), float(R[2, 2]))
+        ry = math.atan2(float(-R[2, 0]), sy)
+        rz = math.atan2(float(R[1, 0]), float(R[0, 0]))
+    else:
+        rx = math.atan2(float(-R[1, 2]), float(R[1, 1]))
+        ry = math.atan2(float(-R[2, 0]), sy)
+        rz = 0.0
+    return rx, ry, rz
+
+
+def quat_to_rot(q) -> np.ndarray:
+    x, y, z, w = [float(v) for v in q]
+    n = math.sqrt(x * x + y * y + z * z + w * w)
+    x, y, z, w = x / n, y / n, z / n, w / n
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ],
+        dtype=np.float64,
+    )
+
+
+def rpy_to_quat(r: float, p: float, y: float) -> tuple[float, float, float, float]:
+    cr, sr = math.cos(r / 2.0), math.sin(r / 2.0)
+    cp, sp = math.cos(p / 2.0), math.sin(p / 2.0)
+    cy, sy = math.cos(y / 2.0), math.sin(y / 2.0)
+    return (
+        sr * cp * cy - cr * sp * sy,
+        cr * sp * cy + sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+        cr * cp * cy + sr * sp * sy,
+    )
+
+
+def make_T(pos, quat_xyzw) -> np.ndarray:
+    T = np.eye(4, dtype=np.float64)
+    T[:3, :3] = quat_to_rot(quat_xyzw)
+    T[:3, 3] = [float(v) for v in pos]
+    return T
+
+
+def make_T_rpy_deg(pos_m, rpy_deg) -> np.ndarray:
+    T = np.eye(4, dtype=np.float64)
+    T[:3, :3] = rpy_rad_to_rot(*(math.radians(v) for v in rpy_deg))
+    T[:3, 3] = [float(v) for v in pos_m]
+    return T
+
+
+def rot_err_deg(R1: np.ndarray, R2: np.ndarray) -> float:
+    c = (float(np.trace(R1.T @ R2)) - 1.0) / 2.0
+    return math.degrees(math.acos(max(-1.0, min(1.0, c))))
+
+
+def detect_usb_can(default: str = "can0") -> str:
+    for p in sorted(Path("/sys/class/net").glob("can*")):
+        try:
+            out = subprocess.check_output(["ethtool", "-i", p.name], text=True, stderr=subprocess.DEVNULL)
+            if "driver: gs_usb" in out:
+                return p.name
+        except Exception:
+            pass
+    return default
+
+
+# ----------------------------------------------------------------------
+# 静态点位存储
+# ----------------------------------------------------------------------
+class PoseStore:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._lock = threading.Lock()
+        self.poses: dict[str, dict] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if self.path.is_file():
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    self.poses = data
+            except Exception:
+                self.poses = {}
+        if "home" not in self.poses:
+            self.poses["home"] = {
+                "joints_deg": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "note": "默认零位",
+                "updated": datetime.now().isoformat(timespec="seconds"),
+            }
+            self._save_unlocked()
+
+    def _save_unlocked(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(self.poses, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def list_all(self) -> list[dict]:
+        with self._lock:
+            return [{"name": k, **v} for k, v in self.poses.items()]
+
+    def get(self, name: str) -> dict | None:
+        with self._lock:
+            item = self.poses.get(name)
+            return dict(item) if item else None
+
+    def save(self, name: str, joints_deg: list[float], flange_mm=None, note: str = "") -> None:
+        name = name.strip()
+        if not name:
+            raise ValueError("位置名称不能为空")
+        if len(joints_deg) != 6:
+            raise ValueError("需要 6 个关节角度")
+        with self._lock:
+            self.poses[name] = {
+                "joints_deg": [round(float(v), 2) for v in joints_deg],
+                "flange_mm": flange_mm,
+                "note": note,
+                "updated": datetime.now().isoformat(timespec="seconds"),
+            }
+            self._save_unlocked()
+
+    def rename_or_edit(self, name: str, new_name: str | None = None, joints_deg=None, note: str | None = None) -> str:
+        with self._lock:
+            if name not in self.poses:
+                raise KeyError(f"未找到位置：{name}")
+            item = dict(self.poses[name])
+            target_name = (new_name or name).strip()
+            if not target_name:
+                raise ValueError("新名称不能为空")
+            if target_name != name and target_name in self.poses:
+                raise ValueError(f"名称已存在：{target_name}")
+            if joints_deg is not None:
+                if len(joints_deg) != 6:
+                    raise ValueError("需要 6 个关节角度")
+                item["joints_deg"] = [round(float(v), 2) for v in joints_deg]
+            if note is not None:
+                item["note"] = str(note)
+            item["updated"] = datetime.now().isoformat(timespec="seconds")
+            if target_name != name:
+                del self.poses[name]
+            self.poses[target_name] = item
+            self._save_unlocked()
+            return target_name
+
+    def delete(self, name: str) -> None:
+        with self._lock:
+            if name not in self.poses:
+                raise KeyError(f"未找到位置：{name}")
+            del self.poses[name]
+            self._save_unlocked()
+
+
+# ----------------------------------------------------------------------
+# hotpotOS-backend 主节点
+# ----------------------------------------------------------------------
+class HotpotOSBackend(Node):
+    def __init__(
+        self,
+        *,
+        can_iface: str,
+        handeye_yaml: Path,
+        poses_json: Path,
+        hotpotos_yaml: Path,
+        http_host: str = "0.0.0.0",
+        http_port: int = 8770,
+        stream_fps: float = 15.0,
+        stream_scale: float = 0.75,
+        default_speed_pct: int = 15,
+    ) -> None:
+        super().__init__("hotpotos_backend")
+        self.host = http_host
+        self.port = int(http_port)
+        self.can_iface = detect_usb_can() if can_iface in ("", "auto") else can_iface
+        self.handeye_path = handeye_yaml
+        self.hotpotos_yaml = hotpotos_yaml
+        self.pose_store = PoseStore(poses_json)
+        self._stream_period = 1.0 / max(stream_fps, 1.0)
+        self._stream_scale = min(max(stream_scale, 0.3), 1.0)
+        self._last_encode_t = 0.0
+
+        self.speed_pct = max(1, min(50, int(default_speed_pct)))
+        self.min_z_m = 0.02
+        self.max_radius_m = 0.62
+        self.gripper_max_mm = 80.0
+
+        self.T_flange_cam = self._load_handeye(self.handeye_path)
+        self.T_flange_tcp = make_T((0.0, 0.0, TCP_Z_OFFSET_M), (0.0, 0.0, 0.0, 1.0))
+        self.T_tcp_flange = np.linalg.inv(self.T_flange_tcp)
+
+        self._lock = threading.Lock()
+        self._can_lock = threading.Lock()
+        self._task_lock = threading.Lock()
+        self._cancel_event = threading.Event()
+
+        self._jpeg: bytes | None = None
+        self._frame_seq = 0
+        self._K = None
+        self._last_det: dict | None = None
+
+        self._arm_connected = False
+        self._arm_error = ""
+        self._joints_deg: list[float] = []
+        self._flange_xyz_mm: list[float] = []
+        self._flange_rpy_deg: list[float] = []
+        self._flange_T: np.ndarray | None = None
+        self._flange_buf: deque[tuple[float, np.ndarray]] = deque(maxlen=1500)
+        self._gripper_mm: float = 0.0
+        self._ctrl_mode: int = 0xFF
+        self._arm_status: int = 0xFF
+        self._motors_enabled: list[bool] = []
+        self._last_joints_deg1000: list[int] | None = None
+
+        self._task_state = {
+            "running": False,
+            "name": "",
+            "stage": "空闲",
+            "ok": True,
+            "message": "就绪",
+            "logs": [],
+        }
+        self._hotpotos_current: dict | None = None
+        self._hotpotos_history: list[str] = []
+        self._hotpotos_view_names = {"pot_view_name": "", "food_view_name": ""}
+
+        self.piper: C_PiperInterface_V2 | None = None
+        self._connect_can()
+
+        self.bridge = CvBridge()
+        cb = ReentrantCallbackGroup()
+        img_qos = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        task_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=10,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        self.create_subscription(Image, "/camera/color/image_raw", self._on_image, img_qos, callback_group=cb)
+        self.create_subscription(CameraInfo, "/camera/color/camera_info", self._on_info, 10, callback_group=cb)
+        self.create_subscription(DetectionArray, "/detector/result", self._on_dets, 10, callback_group=cb)
+        self.det_cli = self.create_client(Detect, "/detector/detect", callback_group=cb)
+
+        # HotpotOS 上层任务协议对接（监视 + 下发）
+        self.create_subscription(String, "/hotpotos/task/feedback", self._on_hotpotos_feedback, task_qos, callback_group=cb)
+        self.hotpotos_submit_pub = self.create_publisher(String, "/hotpotos/task/submit", task_qos)
+
+        # 标准 /control/* Service 与 Action（无缝对接 HotpotOS RosControlAdapter）
+        self.create_service(Transform, "/control/transform", self._srv_transform, callback_group=cb)
+        self.create_service(GripperCmd, "/control/gripper", self._srv_gripper, callback_group=cb)
+        self.create_service(Trigger, "/control/stop", self._srv_stop, callback_group=cb)
+        for cls, name, fn in (
+            (MoveJoints, "/control/move_joints", self._ac_move_joints),
+            (GoHome, "/control/go_home", self._ac_go_home),
+            (ExecuteWaypoints, "/control/execute_waypoints", self._ac_execute_waypoints),
+            (Gripper, "/control/gripper_action", self._ac_gripper),
+        ):
+            ActionServer(
+                self,
+                cls,
+                name,
+                execute_callback=fn,
+                goal_callback=lambda _: GoalResponse.REJECT if self._task_lock.locked() else GoalResponse.ACCEPT,
+                cancel_callback=self._ac_cancel,
+                callback_group=cb,
+            )
+
+        self.joint_pub = self.create_publisher(JointState, "/arm/joint_states", 10)
+        self.flange_pub = self.create_publisher(PoseStamped, "/arm/flange_pose", 10)
+        self.status_pub = self.create_publisher(String, "/arm/status", 10)
+
+        self.create_timer(1.0 / 30.0, self._arm_tick, callback_group=cb)
+        self.get_logger().info(f"hotpotOS-backend 就绪：http://{self.host}:{self.port} | CAN={self.can_iface}")
+
+    # ------------------------------------------------------------------
+    def _load_handeye(self, path: Path) -> np.ndarray | None:
+        if not path.is_file():
+            self.get_logger().warn(f"handeye.yaml 不存在：{path}")
+            return None
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+        t = cfg["translation_mm"]
+        q = cfg["rotation_quat_xyzw"]
+        T = make_T((t[0] * 1e-3, t[1] * 1e-3, t[2] * 1e-3), q)
+        self.get_logger().info(f"已加载手眼外参：{path} xyz_mm={t}")
+        return T
+
+    def _connect_can(self) -> None:
+        try:
+            self.piper = C_PiperInterface_V2(self.can_iface)
+            self.piper.ConnectPort()
+            time.sleep(0.3)
+            self._arm_connected = True
+            self._arm_error = ""
+            self.get_logger().info(f"已连接机械臂 CAN {self.can_iface}")
+        except Exception as exc:
+            self._arm_connected = False
+            self._arm_error = str(exc)
+            self.get_logger().error(f"连接 CAN {self.can_iface} 失败：{exc}")
+
+    def _log_task(self, text: str, stage: str | None = None) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        with self._lock:
+            if stage is not None:
+                self._task_state["stage"] = stage
+            self._task_state["message"] = text
+            self._task_state["logs"].append(f"[{ts}] {text}")
+            self._task_state["logs"] = self._task_state["logs"][-40:]
+
+    # ------------------------------------------------------------------
+    # 机械臂 30Hz 反馈循环
+    # ------------------------------------------------------------------
+    def _arm_tick(self) -> None:
+        if not self._arm_connected or self.piper is None:
+            return
+        try:
+            with self._can_lock:
+                js = self.piper.GetArmJointMsgs().joint_state
+                ep = self.piper.GetArmEndPoseMsgs().end_pose
+                gs = self.piper.GetArmGripperMsgs().gripper_state
+                st = self.piper.GetArmStatus().arm_status
+                en = [bool(x) for x in self.piper.GetArmEnableStatus()]
+        except Exception as exc:
+            self._arm_error = str(exc)
+            return
+
+        now_msg = self.get_clock().now().to_msg()
+        now_s = float(now_msg.sec) + float(now_msg.nanosec) * 1e-9
+
+        j1000 = [int(js.joint_1), int(js.joint_2), int(js.joint_3), int(js.joint_4), int(js.joint_5), int(js.joint_6)]
+        jdeg = [round(v / 1000.0, 2) for v in j1000]
+        jrad = [v * DEG1000_TO_RAD for v in j1000]
+
+        xyz_m = (ep.X_axis * UM_TO_M, ep.Y_axis * UM_TO_M, ep.Z_axis * UM_TO_M)
+        rpy_rad = (ep.RX_axis * DEG1000_TO_RAD, ep.RY_axis * DEG1000_TO_RAD, ep.RZ_axis * DEG1000_TO_RAD)
+        rpy_deg = [round(math.degrees(v), 2) for v in rpy_rad]
+        xyz_mm = [round(v * 1000.0, 1) for v in xyz_m]
+        T_flange = make_T_rpy_deg(xyz_m, rpy_deg)
+
+        g_mm = round(max(0.0, min(100.0, float(getattr(gs, "grippers_angle", 0)) * 1e-3)), 1)
+        cm = int(getattr(st, "ctrl_mode", 0xFF))
+        ast = int(getattr(st, "arm_status", 0xFF))
+
+        with self._lock:
+            self._last_joints_deg1000 = j1000
+            self._joints_deg = jdeg
+            self._flange_xyz_mm = xyz_mm
+            self._flange_rpy_deg = rpy_deg
+            self._flange_T = T_flange
+            self._flange_buf.append((now_s, T_flange))
+            while len(self._flange_buf) > 2 and self._flange_buf[0][0] < now_s - 35.0:
+                self._flange_buf.popleft()
+            self._gripper_mm = g_mm
+            self._ctrl_mode = cm
+            self._arm_status = ast
+            self._motors_enabled = en
+            self._arm_error = ""
+
+        # 兼容发布标准 ROS 2 状态话题
+        jmsg = JointState(name=ARM_JOINTS, position=jrad)
+        jmsg.header.stamp = now_msg
+        self.joint_pub.publish(jmsg)
+
+        qx, qy, qz, qw = rpy_to_quat(*rpy_rad)
+        pmsg = PoseStamped()
+        pmsg.header.stamp = now_msg
+        pmsg.header.frame_id = "base_link"
+        pmsg.pose.position.x, pmsg.pose.position.y, pmsg.pose.position.z = xyz_m
+        pmsg.pose.orientation.x, pmsg.pose.orientation.y, pmsg.pose.orientation.z, pmsg.pose.orientation.w = qx, qy, qz, qw
+        self.flange_pub.publish(pmsg)
+
+        self.status_pub.publish(
+            String(
+                data=json.dumps(
+                    {
+                        "can": self.can_iface,
+                        "ctrl_mode": cm,
+                        "arm_status": ast,
+                        "enabled": en,
+                        "joints_deg": jdeg,
+                        "gripper_mm": g_mm,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # 视觉与视频流
+    # ------------------------------------------------------------------
+    def _on_info(self, msg: CameraInfo) -> None:
+        self._K = np.array(msg.k, dtype=np.float64).reshape(3, 3)
+
+    def _on_dets(self, msg: DetectionArray) -> None:
+        stamp = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
+        items = []
+        for d in msg.detections:
+            p, q = d.pose_cam.pose.position, d.pose_cam.pose.orientation
+            T_cam = make_T((p.x, p.y, p.z), (q.x, q.y, q.z, q.w))
+            base_mm = None
+            T_base = self._cam_to_base_T(T_cam, stamp)
+            if T_base is not None:
+                base_mm = [round(float(v) * 1000.0, 1) for v in T_base[:3, 3]]
+            items.append(
+                {
+                    "id": int(d.id),
+                    "corners": [float(v) for v in d.corners],
+                    "cam_mm": [round(float(p.x) * 1000.0, 1), round(float(p.y) * 1000.0, 1), round(float(p.z) * 1000.0, 1)],
+                    "base_mm": base_mm,
+                    "T_cam": T_cam,
+                }
+            )
+        with self._lock:
+            self._last_det = {"stamp": stamp, "items": items}
+
+    def _cam_to_base_T(self, T_cam: np.ndarray, stamp: float) -> np.ndarray | None:
+        if self.T_flange_cam is None:
+            return None
+        with self._lock:
+            buf = list(self._flange_buf)
+            latest = self._flange_T
+        if buf:
+            nearest = min(buf, key=lambda it: abs(it[0] - stamp))
+            if abs(nearest[0] - stamp) <= 0.6:
+                return nearest[1] @ self.T_flange_cam @ T_cam
+        if latest is not None:
+            return latest @ self.T_flange_cam @ T_cam
+        return None
+
+    def _on_image(self, msg: Image) -> None:
+        now = time.time()
+        if self._last_encode_t and (now - self._last_encode_t) < self._stream_period:
+            return
+        self._last_encode_t = now
+        try:
+            frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
+        except Exception:
+            return
+
+        with self._lock:
+            det = self._last_det
+            K = self._K
+
+        y = 24
+        if det and det["items"]:
+            for item in det["items"]:
+                color = (0, 220, 120)
+                corners = item.get("corners") or []
+                if len(corners) == 8:
+                    pts = np.array(corners, dtype=np.int32).reshape(4, 2)
+                    cv2.polylines(frame, [pts], True, color, 2, cv2.LINE_AA)
+                if K is not None:
+                    T = item["T_cam"]
+                    rvec, _ = cv2.Rodrigues(T[:3, :3])
+                    cv2.drawFrameAxes(frame, K, np.zeros(5), rvec, T[:3, 3], 0.025, 2)
+                btxt = f"  base={item['base_mm']}mm" if item["base_mm"] else ""
+                text = f"tag {item['id']}  z={item['cam_mm'][2]:.0f}mm{btxt}"
+                cv2.putText(frame, text, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.52, color, 2, cv2.LINE_AA)
+                y += 22
+
+        if self._stream_scale < 0.999:
+            frame = cv2.resize(frame, None, fx=self._stream_scale, fy=self._stream_scale, interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+        if ok:
+            with self._lock:
+                self._jpeg = buf.tobytes()
+                self._frame_seq += 1
+
+    # ------------------------------------------------------------------
+    # 机械臂控制原语（直接 CAN，确定性高，不误进 ERROR）
+    # ------------------------------------------------------------------
+    def _ensure_can(self) -> None:
+        if not self._arm_connected or self.piper is None:
+            raise RuntimeError(f"机械臂未连接（{self.can_iface}: {self._arm_error}）")
+
+    def set_speed(self, speed_pct: int) -> tuple[bool, str]:
+        spd = max(1, min(50, int(speed_pct)))
+        self.speed_pct = spd
+        if self._arm_connected and self.piper is not None and self._ctrl_mode == 0x01:
+            with self._can_lock:
+                self.piper.MotionCtrl_2(0x01, 0x01, spd, 0x00)
+        return True, f"速度已设为 {spd}%（安全上限 50%）"
+
+    def clear_error(self) -> tuple[bool, str]:
+        """安全清错：仅在确实处于急停/异常时发恢复，不误触发示教掉电。"""
+        self._ensure_can()
+        self._cancel_event.set()
+        with self._lock:
+            ast = self._arm_status
+            cm = self._ctrl_mode
+        if ast == 0x01:
+            with self._can_lock:
+                self.piper.MotionCtrl_1(0x02, 0, 0)
+            time.sleep(0.4)
+        elif ast != 0x00:
+            with self._can_lock:
+                self.piper.MotionCtrl_1(0x02, 0, 0)
+            time.sleep(0.4)
+        if cm == 0x02:
+            with self._can_lock:
+                self.piper.MotionCtrl_2(0x00, 0x01, self.speed_pct, 0x00)
+            time.sleep(0.3)
+        return True, "已发送清错与恢复指令"
+
+    def arm_enable(self, speed_pct: int | None = None) -> tuple[bool, str]:
+        self._ensure_can()
+        if speed_pct is not None:
+            self.speed_pct = max(1, min(50, int(speed_pct)))
+        with self._lock:
+            ast = self._arm_status
+            cm = self._ctrl_mode
+        if ast == 0x01:
+            with self._can_lock:
+                self.piper.MotionCtrl_1(0x02, 0, 0)
+            time.sleep(0.4)
+        if cm == 0x02:
+            with self._can_lock:
+                self.piper.MotionCtrl_2(0x00, 0x01, self.speed_pct, 0x00)
+            time.sleep(0.4)
+        deadline = time.monotonic() + 3.0
+        ok = False
+        while time.monotonic() < deadline:
+            with self._can_lock:
+                if self.piper.EnablePiper():
+                    ok = True
+                    break
+            time.sleep(0.1)
+        with self._can_lock:
+            self.piper.MotionCtrl_2(0x01, 0x01, self.speed_pct, 0x00)
+        time.sleep(0.2)
+        if not ok:
+            return False, "使能未完全就绪，请检查物理急停或示教按键"
+        return True, f"已使能并切入 CAN 控制（速度 {self.speed_pct}%）"
+
+    def enter_teaching(self) -> tuple[bool, str]:
+        """切入拖动示教模式，方便手拖摆位后保存静态位置。"""
+        self._ensure_can()
+        self._cancel_event.set()
+        with self._can_lock:
+            self.piper.MotionCtrl_1(0x00, 0x00, 0x01)
+        time.sleep(0.3)
+        return True, "已请求进入拖动示教（TEACHING），现在可手拖机械臂摆位"
+
+    def safe_stop(self) -> tuple[bool, str]:
+        """安全停机：中断当前任务并原地锁定关节角（保持使能不掉臂、不进 ERROR）。"""
+        self._cancel_event.set()
+        if not self._arm_connected or self.piper is None:
+            return True, "已中断任务（CAN 未连接）"
+        with self._lock:
+            cur = list(self._last_joints_deg1000) if self._last_joints_deg1000 else None
+            cm = self._ctrl_mode
+        if cur is not None and cm == 0x01:
+            with self._can_lock:
+                self.piper.MotionCtrl_2(0x01, 0x01, 10, 0x00)
+                self.piper.JointCtrl(*cur)
+        self._log_task("已触发安全停机：原地锁死（保持使能，无 ERROR）", "已安全停机")
+        return True, "已安全停机并原地锁定（保持使能不掉臂）"
+
+    def arm_disable(self) -> tuple[bool, str]:
+        self._ensure_can()
+        self._cancel_event.set()
+        with self._can_lock:
+            self.piper.DisableArm(7)
+        return True, "已发送失能指令（电机已断抱闸）"
+
+    # ------------------------------------------------------------------
+    # 底层动作执行（直达固件，不走 MoveIt）
+    # ------------------------------------------------------------------
+    def _move_joints_direct(self, target_deg: list[float], speed_pct: int, timeout_s: float = 20.0) -> None:
+        self._ensure_can()
+        spd = max(1, min(50, int(speed_pct)))
+        cmd = [int(round(float(v) * 1000.0)) for v in target_deg[:6]]
+        with self._can_lock:
+            self.piper.MotionCtrl_2(0x01, 0x01, spd, 0x00)
+            self.piper.JointCtrl(*cmd)
+
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout_s:
+            if self._cancel_event.is_set():
+                raise RuntimeError("任务已被安全中断")
+            with self._lock:
+                cur = list(self._joints_deg)
+                ast = self._arm_status
+            if ast != 0x00:
+                raise RuntimeError(f"机械臂状态异常：{ARM_STATUS_NAMES.get(ast, hex(ast))}")
+            if len(cur) == 6:
+                err = max(abs(cur[i] - target_deg[i]) for i in range(6))
+                if err <= 1.5:
+                    time.sleep(0.25)
+                    return
+            # 周期补发防丢包
+            with self._can_lock:
+                self.piper.MotionCtrl_2(0x01, 0x01, spd, 0x00)
+                self.piper.JointCtrl(*cmd)
+            time.sleep(0.08)
+        raise TimeoutError(f"关节直达超时（>{timeout_s:.0f}s）")
+
+    def _move_tcp_direct(self, tcp_xyz_m: tuple[float, float, float], tcp_rpy_deg: tuple[float, float, float], speed_pct: int, timeout_s: float = 15.0) -> None:
+        """把目标指尖（tcp_link）位姿换算为法兰位姿，直接发给 PiPER EndPoseCtrl。"""
+        self._ensure_can()
+        x, y, z = tcp_xyz_m
+        if z < self.min_z_m:
+            raise ValueError(f"目标 Z={z*1000:.1f}mm 低于安全下限 {self.min_z_m*1000:.0f}mm")
+        if math.sqrt(x * x + y * y + z * z) > self.max_radius_m:
+            raise ValueError(f"目标超出工作空间半径 {self.max_radius_m*1000:.0f}mm")
+
+        T_base_tcp = make_T_rpy_deg(tcp_xyz_m, tcp_rpy_deg)
+        T_base_flange = T_base_tcp @ self.T_tcp_flange
+        fx, fy, fz = [float(v) for v in T_base_flange[:3, 3]]
+        fr, fp, fyaw = rot_to_rpy_rad(T_base_flange[:3, :3])
+
+        spd = max(1, min(50, int(speed_pct)))
+        X = int(round(fx * M_TO_UM))
+        Y = int(round(fy * M_TO_UM))
+        Z = int(round(fz * M_TO_UM))
+        RX = int(round(fr * RAD_TO_DEG1000))
+        RY = int(round(fp * RAD_TO_DEG1000))
+        RZ = int(round(fyaw * RAD_TO_DEG1000))
+
+        with self._can_lock:
+            self.piper.MotionCtrl_2(0x01, 0x00, spd, 0x00)
+            self.piper.EndPoseCtrl(X, Y, Z, RX, RY, RZ)
+
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout_s:
+            if self._cancel_event.is_set():
+                raise RuntimeError("任务已被安全中断")
+            with self._lock:
+                cur_T = self._flange_T
+                ast = self._arm_status
+            if ast != 0x00:
+                raise RuntimeError(f"机械臂状态异常：{ARM_STATUS_NAMES.get(ast, hex(ast))}")
+            if cur_T is not None:
+                dist_mm = float(np.linalg.norm(cur_T[:3, 3] - T_base_flange[:3, 3]) * 1000.0)
+                r_err = rot_err_deg(cur_T[:3, :3], T_base_flange[:3, :3])
+                if dist_mm <= 4.0 and r_err <= 3.0:
+                    time.sleep(0.25)
+                    return
+            with self._can_lock:
+                self.piper.MotionCtrl_2(0x01, 0x00, spd, 0x00)
+                self.piper.EndPoseCtrl(X, Y, Z, RX, RY, RZ)
+            time.sleep(0.08)
+        raise TimeoutError(f"末端位姿直达超时（>{timeout_s:.0f}s，请确认目标在可达范围内）")
+
+    def _set_gripper_direct(self, width_mm: float, effort: float = 0.6) -> None:
+        self._ensure_can()
+        w_mm = max(0.0, min(self.gripper_max_mm, float(width_mm)))
+        eff = int(round(max(0.1, min(1.0, float(effort))) * 2000.0))
+        with self._can_lock:
+            self.piper.MotionCtrl_2(0x01, 0x01, self.speed_pct, 0x00)
+            self.piper.GripperCtrl(int(round(w_mm * 1000.0)), eff, 0x01, 0x00)
+        time.sleep(0.6)
+
+    def _detect_tag_base(self, tag_id: int, timeout_s: float = 8.0) -> tuple[float, float, float]:
+        if not self.det_cli.wait_for_service(timeout_sec=2.0):
+            raise RuntimeError("/detector/detect 服务未就绪（detector_node 未运行？）")
+        now = self.get_clock().now().nanoseconds * 1e-9
+        req = Detect.Request()
+        req.min_stamp_sec = max(0.0, now - 0.6)
+        req.want_ids = [int(tag_id)]
+        req.wait_timeout_s = max(1.0, timeout_s - 0.5)
+        fut = self.det_cli.call_async(req)
+        dl = time.monotonic() + timeout_s
+        while not fut.done():
+            if self._cancel_event.is_set():
+                raise RuntimeError("任务已被安全中断")
+            if time.monotonic() > dl:
+                raise TimeoutError("检测 tag 超时")
+            time.sleep(0.02)
+        res = fut.result()
+        if not res.success or not res.detections.detections:
+            raise RuntimeError(f"未检测到 tag {tag_id}：{res.message}")
+        d = res.detections.detections[0]
+        p, q = d.pose_cam.pose.position, d.pose_cam.pose.orientation
+        stamp = float(d.pose_cam.header.stamp.sec) + float(d.pose_cam.header.stamp.nanosec) * 1e-9
+        if stamp <= 0.0:
+            stamp = float(res.detections.header.stamp.sec) + float(res.detections.header.stamp.nanosec) * 1e-9
+        T_cam = make_T((p.x, p.y, p.z), (q.x, q.y, q.z, q.w))
+        T_base = self._cam_to_base_T(T_cam, stamp)
+        if T_base is None:
+            raise RuntimeError("手眼变换失败：未加载 handeye.yaml 或无机械臂位姿")
+        return float(T_base[0, 3]), float(T_base[1, 3]), float(T_base[2, 3])
+
+    # ------------------------------------------------------------------
+    # 任务调度（单任务互斥）
+    # ------------------------------------------------------------------
+    def _start_task(self, name: str, fn) -> tuple[bool, str]:
+        if not self._task_lock.acquire(blocking=False):
+            return False, "已有任务正在运行，请等待完成或先点击安全停机"
+        self._cancel_event.clear()
+        with self._lock:
+            self._task_state["running"] = True
+            self._task_state["name"] = name
+            self._task_state["ok"] = True
+            self._task_state["stage"] = "启动中"
+            self._task_state["message"] = f"开始任务：{name}"
+            self._task_state["logs"] = []
+
+        def worker():
+            try:
+                fn()
+                self._log_task(f"✓ 任务完成：{name}", "已完成")
+                with self._lock:
+                    self._task_state["ok"] = True
+            except Exception as exc:
+                self._log_task(f"✗ 任务失败：{exc}", "失败")
+                with self._lock:
+                    self._task_state["ok"] = False
+            finally:
+                with self._lock:
+                    self._task_state["running"] = False
+                self._task_lock.release()
+
+        threading.Thread(target=worker, daemon=True).start()
+        return True, f"已启动任务：{name}"
+
+    def start_gripper_task(self, width_mm: float, effort: float = 0.6) -> tuple[bool, str]:
+        def run():
+            self._log_task(f"调整夹爪到 {width_mm:.1f} mm（力矩 {effort:.2f}）...", "执行夹爪")
+            self._set_gripper_direct(width_mm, effort)
+            self._log_task(f"夹爪已调整到 {width_mm:.1f} mm")
+
+        return self._start_task(f"调整夹爪 ({width_mm:.0f}mm)", run)
+
+    def start_goto_pose_task(self, pose_name: str, speed_pct: int | None = None) -> tuple[bool, str]:
+        item = self.pose_store.get(pose_name)
+        if item is None:
+            return False, f"未找到已保存位置：{pose_name}"
+        spd = self.speed_pct if speed_pct is None else max(1, min(50, int(speed_pct)))
+        jdeg = list(item["joints_deg"])
+
+        def run():
+            self._log_task(f"关节直达「{pose_name}」{jdeg}°（速度 {spd}%，不走 MoveIt）...", "直达位置")
+            self._move_joints_direct(jdeg, spd)
+
+        return self._start_task(f"回到位置「{pose_name}」", run)
+
+    def start_pick_task(self, params: dict) -> tuple[bool, str]:
+        tag_id = int(params.get("tag_id", 3))
+        grasp_z = float(params.get("grasp_z_m", 0.03))
+        pre_z = float(params.get("pre_z_m", 0.02))
+        place_z = float(params.get("place_z_m", 0.02))
+        place_pose = str(params.get("place_pose", "")).strip()
+        rpy = [
+            float(params.get("roll_deg", 180.0)),
+            float(params.get("pitch_deg", 0.0)),
+            float(params.get("yaw_deg", -90.0)),
+        ]
+        open_mm = float(params.get("open_mm", 75.0))
+        close_mm = float(params.get("close_mm", 10.0))
+        spd = max(1, min(50, int(params.get("speed_pct", self.speed_pct))))
+
+        def run():
+            self._log_task(f"1/5 检测目标 tag {tag_id} 并手眼变换...", "视觉检测")
+            x, y, z = self._detect_tag_base(tag_id)
+            grasp_h = max(z + grasp_z, self.min_z_m)
+            pre_h = max(grasp_h + pre_z, grasp_h + 0.01)
+            self._log_task(
+                f"tag {tag_id} 基座坐标=({x*1000:.1f}, {y*1000:.1f}, {z*1000:.1f})mm | "
+                f"预抓取Z={pre_h*1000:.1f}mm 抓取Z={grasp_h*1000:.1f}mm 姿态RPY={rpy}°"
+            )
+
+            self._log_task(f"2/5 张开夹爪到 {open_mm:.0f} mm...", "张开夹爪")
+            self._set_gripper_direct(open_mm)
+
+            self._log_task(f"3/5 移动到目标上方预抓取点（Z={pre_h*1000:.1f}mm）...", "到达预抓取点")
+            self._move_tcp_direct((x, y, pre_h), tuple(rpy), spd)
+
+            self._log_task(f"4/5 下探到抓取点（Z={grasp_h*1000:.1f}mm）并闭合夹爪到 {close_mm:.0f}mm...", "下探夹持")
+            self._move_tcp_direct((x, y, grasp_h), tuple(rpy), max(10, spd))
+            self._set_gripper_direct(close_mm)
+
+            lift_h = max(pre_h, grasp_h + 0.08)
+            self._log_task(f"5/5 垂直抬升到安全高度（Z={lift_h*1000:.1f}mm）...", "抬升")
+            self._move_tcp_direct((x, y, lift_h), tuple(rpy), spd)
+
+            if place_pose:
+                item = self.pose_store.get(place_pose)
+                if item is None:
+                    raise RuntimeError(f"放置位置「{place_pose}」不存在")
+                self._log_task(f"移动到放置位置「{place_pose}」...", "移至放置位")
+                self._move_joints_direct(item["joints_deg"], spd)
+                if abs(place_z) > 1e-4 and self._flange_T is not None:
+                    cur_tcp = self._flange_T @ self.T_flange_tcp
+                    px, py, pz = [float(v) for v in cur_tcp[:3, 3]]
+                    cur_rpy = [math.degrees(v) for v in rot_to_rpy_rad(cur_tcp[:3, :3])]
+                    target_pz = max(pz - abs(place_z), self.min_z_m)
+                    self._log_task(f"下探放下偏置（Z={target_pz*1000:.1f}mm）...", "放下")
+                    self._move_tcp_direct((px, py, target_pz), tuple(cur_rpy), spd)
+                self._set_gripper_direct(open_mm)
+                self._log_task(f"已在「{place_pose}」松爪放下")
+
+        return self._start_task(f"夹持一次 (tag {tag_id})", run)
+
+    # ------------------------------------------------------------------
+    # HotpotOS 联调配置与任务监视
+    # ------------------------------------------------------------------
+    def _on_hotpotos_feedback(self, msg: String) -> None:
+        try:
+            fb = json.loads(msg.data)
+        except Exception:
+            return
+        ts = datetime.now().strftime("%H:%M:%S")
+        st = fb.get("status", "")
+        stage = fb.get("stage", "")
+        sub = fb.get("sub_stage", "")
+        err = fb.get("error_code", "")
+        text = fb.get("message", "")
+        tag = fb.get("food_tag_id", "")
+        tid = str(fb.get("task_id", ""))[:8]
+        line = f"[{ts}] #{tid} tag={tag} {st}"
+        if stage:
+            line += f" | {stage}" + (f"/{sub}" if sub else "")
+        if err:
+            line += f" [{err}]"
+        if text:
+            line += f" - {text}"
+        with self._lock:
+            prev = self._hotpotos_current
+            self._hotpotos_current = fb
+            if not self._hotpotos_history or self._hotpotos_history[-1].split("] ", 1)[-1] != line.split("] ", 1)[-1]:
+                self._hotpotos_history.append(line)
+                self._hotpotos_history = self._hotpotos_history[-30:]
+            if prev is None or prev.get("stage") != stage or prev.get("status") != st:
+                self._task_state["logs"].append(f"[HotpotOS] {line}")
+                self._task_state["logs"] = self._task_state["logs"][-40:]
+
+    def read_hotpotos_config(self) -> dict:
+        if not self.hotpotos_yaml.is_file():
+            return {"exists": False, "path": str(self.hotpotos_yaml)}
+        raw = yaml.safe_load(self.hotpotos_yaml.read_text(encoding="utf-8")) or {}
+        pot_rad = [float(v) for v in raw.get("pot_view_joints_rad", [0.0] * 6)]
+        food_rad = [float(v) for v in raw.get("food_view_joints_rad", [0.0] * 6)]
+        return {
+            "exists": True,
+            "path": str(self.hotpotos_yaml),
+            "pot_tag_id": int(raw.get("pot_tag_id", 5)),
+            "food_tag_ids": [int(v) for v in raw.get("food_tag_ids", [])],
+            "pot_view_joints_deg": [round(math.degrees(v), 2) for v in pot_rad],
+            "food_view_joints_deg": [round(math.degrees(v), 2) for v in food_rad],
+            "pot_view_name": self._hotpotos_view_names["pot_view_name"],
+            "food_view_name": self._hotpotos_view_names["food_view_name"],
+            "clearance_m": float(raw.get("clearance_m", 0.12)),
+            "speed_ratio": float(raw.get("speed_ratio", 0.3)),
+        }
+
+    def save_hotpotos_config(self, body: dict) -> tuple[bool, str]:
+        if not self.hotpotos_yaml.is_file():
+            return False, f"未找到 HotpotOS 配置文件：{self.hotpotos_yaml}"
+        raw = yaml.safe_load(self.hotpotos_yaml.read_text(encoding="utf-8")) or {}
+
+        if "pot_tag_id" in body and body["pot_tag_id"] != "":
+            raw["pot_tag_id"] = int(body["pot_tag_id"])
+        if "food_tag_ids" in body:
+            raw["food_tag_ids"] = [int(v) for v in body["food_tag_ids"]]
+        if "clearance_m" in body and body["clearance_m"] != "":
+            raw["clearance_m"] = float(body["clearance_m"])
+        if "speed_ratio" in body and body["speed_ratio"] != "":
+            raw["speed_ratio"] = min(max(float(body["speed_ratio"]), 0.05), 0.5)
+
+        pot_name = str(body.get("pot_view_name", "")).strip()
+        if pot_name:
+            item = self.pose_store.get(pot_name)
+            if item is None:
+                return False, f"视角 1 位置「{pot_name}」不存在"
+            raw["pot_view_joints_rad"] = [round(math.radians(v), 5) for v in item["joints_deg"]]
+            self._hotpotos_view_names["pot_view_name"] = pot_name
+
+        food_name = str(body.get("food_view_name", "")).strip()
+        if food_name:
+            item = self.pose_store.get(food_name)
+            if item is None:
+                return False, f"视角 2 位置「{food_name}」不存在"
+            raw["food_view_joints_rad"] = [round(math.radians(v), 5) for v in item["joints_deg"]]
+            self._hotpotos_view_names["food_view_name"] = food_name
+
+        self.hotpotos_yaml.write_text(yaml.safe_dump(raw, sort_keys=False, allow_unicode=True), encoding="utf-8")
+        return True, "已写入 HotpotOS planner_real.yaml（如 real_task_manager 已运行，重启即可加载新视角）"
+
+    def submit_hotpotos_task(self, food_tag_id: int) -> tuple[bool, str]:
+        if self.hotpotos_submit_pub.get_subscription_count() <= 0:
+            return False, "HotpotOS Task Manager 未在线（请先启动 python3 -m hotpotos.real_task_manager）"
+        tid = str(uuid.uuid4())
+        payload = {"task_id": tid, "food_tag_id": int(food_tag_id)}
+        self.hotpotos_submit_pub.publish(String(data=json.dumps(payload)))
+        self._log_task(f"已向 HotpotOS 下发任务 #{tid[:8]}（food_tag_id={food_tag_id}）")
+        return True, f"已向 HotpotOS 下发任务 #{tid[:8]}（tag {food_tag_id}）"
+
+    # ------------------------------------------------------------------
+    # 标准 /control/* ROS 2 Services & Actions（直连 HotpotOS）
+    # ------------------------------------------------------------------
+    def _srv_transform(self, req: Transform.Request, res: Transform.Response):
+        p, q = req.pose_in.pose.position, req.pose_in.pose.orientation
+        stamp = float(req.pose_in.header.stamp.sec) + float(req.pose_in.header.stamp.nanosec) * 1e-9
+        if stamp <= 0.0:
+            res.success, res.message = False, "R3 拒绝：pose_in.header.stamp 缺失"
+            return res
+        T_base = self._cam_to_base_T(make_T((p.x, p.y, p.z), (q.x, q.y, q.z, q.w)), stamp)
+        if T_base is None:
+            res.success, res.message = False, "手眼变换失败（缺少 handeye.yaml 或法兰缓冲）"
+            return res
+        out = PoseStamped()
+        out.header.stamp = req.pose_in.header.stamp
+        out.header.frame_id = "base_link"
+        out.pose.position.x, out.pose.position.y, out.pose.position.z = [float(v) for v in T_base[:3, 3]]
+        r, pi, y = rot_to_rpy_rad(T_base[:3, :3])
+        qx, qy, qz, qw = rpy_to_quat(r, pi, y)
+        out.pose.orientation.x, out.pose.orientation.y, out.pose.orientation.z, out.pose.orientation.w = qx, qy, qz, qw
+        res.success, res.pose_out, res.message = True, out, "ok"
+        return res
+
+    def _srv_gripper(self, req: GripperCmd.Request, res: GripperCmd.Response):
+        try:
+            self._set_gripper_direct(float(req.width_m) * 1000.0, float(req.effort or 0.6))
+            res.success, res.message = True, f"夹爪已到 {req.width_m*1000:.1f}mm"
+        except Exception as exc:
+            res.success, res.message = False, str(exc)
+        return res
+
+    def _srv_stop(self, _req: Trigger.Request, res: Trigger.Response):
+        ok, msg = self.safe_stop()
+        res.success, res.message = ok, msg
+        return res
+
+    def _ac_cancel(self, _gh):
+        self.safe_stop()
+        return CancelResponse.ACCEPT
+
+    def _ac_move_joints(self, gh):
+        res = MoveJoints.Result()
+        with self._task_lock:
+            self._cancel_event.clear()
+            target_deg = [math.degrees(float(v)) for v in gh.request.joints_rad[:6]]
+            spd = max(1, min(50, int(round(float(gh.request.speed_ratio or 0.15) * 100.0))))
+            settle = float(gh.request.settle_sec) if gh.request.settle_sec > 0 else 0.5
+            try:
+                self._log_task(f"[ROS Action] move_joints -> {[round(v, 1) for v in target_deg]}° ({spd}%)", "ROS 关节运动")
+                self._move_joints_direct(target_deg, spd)
+                time.sleep(min(settle, 3.0))
+                res.success, res.message = True, "ok"
+                gh.succeed()
+            except Exception as exc:
+                res.success, res.message = False, str(exc)
+                (gh.canceled if self._cancel_event.is_set() else gh.abort)()
+        return res
+
+    def _ac_go_home(self, gh):
+        res = GoHome.Result()
+        with self._task_lock:
+            self._cancel_event.clear()
+            home = self.pose_store.get("home") or {"joints_deg": [0.0] * 6}
+            spd = max(1, min(50, int(round(float(gh.request.speed_ratio or 0.15) * 100.0))))
+            try:
+                self._log_task(f"[ROS Action] go_home ({spd}%)", "ROS 回零")
+                self._move_joints_direct(home["joints_deg"], spd)
+                res.success, res.message = True, "ok"
+                gh.succeed()
+            except Exception as exc:
+                res.success, res.message = False, str(exc)
+                (gh.canceled if self._cancel_event.is_set() else gh.abort)()
+        return res
+
+    def _ac_execute_waypoints(self, gh):
+        res = ExecuteWaypoints.Result()
+        with self._task_lock:
+            self._cancel_event.clear()
+            req = gh.request
+            spd = max(1, min(50, int(round(float(req.speed_ratio or 0.15) * 100.0))))
+            try:
+                resolved: list[PoseStamped] = []
+                for idx, wp in enumerate(req.waypoints):
+                    if (req.frame or "base").lower() == "camera":
+                        p, q = wp.pose.position, wp.pose.orientation
+                        st = float(wp.header.stamp.sec) + float(wp.header.stamp.nanosec) * 1e-9
+                        if st <= 0.0:
+                            st = float(req.header.stamp.sec) + float(req.header.stamp.nanosec) * 1e-9
+                        Tb = self._cam_to_base_T(make_T((p.x, p.y, p.z), (q.x, q.y, q.z, q.w)), st)
+                        if Tb is None:
+                            raise RuntimeError(f"wp#{idx} 相机系转换失败")
+                        xyz = tuple(float(v) for v in Tb[:3, 3])
+                        rpy = tuple(math.degrees(v) for v in rot_to_rpy_rad(Tb[:3, :3]))
+                    else:
+                        p, q = wp.pose.position, wp.pose.orientation
+                        xyz = (float(p.x), float(p.y), float(p.z))
+                        rpy = tuple(math.degrees(v) for v in rot_to_rpy_rad(quat_to_rot((q.x, q.y, q.z, q.w))))
+                    self._log_task(f"[ROS Action] wp#{idx+1}/{len(req.waypoints)} -> {[round(v*1000,1) for v in xyz]}mm", "ROS 途径点")
+                    gh.publish_feedback(ExecuteWaypoints.Feedback(current_index=idx, total=len(req.waypoints), dist_mm=0.0))
+                    self._move_tcp_direct(xyz, rpy, spd)
+                    resolved.append(wp)
+                res.resolved_base = resolved
+                res.success, res.message = True, f"全部 {len(resolved)} 点执行完成"
+                gh.succeed()
+            except Exception as exc:
+                res.success, res.message = False, str(exc)
+                (gh.canceled if self._cancel_event.is_set() else gh.abort)()
+        return res
+
+    def _ac_gripper(self, gh):
+        res = Gripper.Result()
+        with self._task_lock:
+            self._cancel_event.clear()
+            try:
+                w_mm = float(gh.request.width_m) * 1000.0
+                self._log_task(f"[ROS Action] gripper -> {w_mm:.1f}mm", "ROS 夹爪")
+                self._set_gripper_direct(w_mm, float(gh.request.effort or 0.6))
+                with self._lock:
+                    res.actual_width_m = float(self._gripper_mm) * 1e-3
+                res.success, res.message = True, f"夹爪已到 {w_mm:.1f}mm"
+                gh.succeed()
+            except Exception as exc:
+                res.success, res.message = False, str(exc)
+                (gh.canceled if self._cancel_event.is_set() else gh.abort)()
+        return res
+
+    # ------------------------------------------------------------------
+    # 状态聚合
+    # ------------------------------------------------------------------
+    def get_state(self) -> dict:
+        with self._lock:
+            det = self._last_det
+            hp_cur = dict(self._hotpotos_current) if self._hotpotos_current else None
+            hp_hist = list(self._hotpotos_history)
+            return {
+                "ok": True,
+                "image_ok": self._jpeg is not None,
+                "detect_ready": self.det_cli.service_is_ready(),
+                "handeye_loaded": self.T_flange_cam is not None,
+                "arm": {
+                    "connected": self._arm_connected,
+                    "can": self.can_iface,
+                    "error": self._arm_error,
+                    "speed_pct": self.speed_pct,
+                    "ctrl_mode": self._ctrl_mode,
+                    "ctrl_mode_name": CTRL_MODE_NAMES.get(self._ctrl_mode, f"未知(0x{self._ctrl_mode:02x})"),
+                    "arm_status": self._arm_status,
+                    "arm_status_name": ARM_STATUS_NAMES.get(self._arm_status, f"未知(0x{self._arm_status:02x})"),
+                    "motors_enabled": self._motors_enabled,
+                    "enabled_count": sum(1 for x in self._motors_enabled if x),
+                    "joints_deg": list(self._joints_deg),
+                    "flange_xyz_mm": list(self._flange_xyz_mm),
+                    "flange_rpy_deg": list(self._flange_rpy_deg),
+                    "gripper_mm": self._gripper_mm,
+                },
+                "detections": []
+                if not det
+                else [{"id": i["id"], "cam_mm": i["cam_mm"], "base_mm": i["base_mm"]} for i in det["items"]],
+                "task": dict(self._task_state),
+                "poses": self.pose_store.list_all(),
+                "hotpotos": {
+                    "task_manager_online": self.hotpotos_submit_pub.get_subscription_count() > 0,
+                    "config": self.read_hotpotos_config(),
+                    "current": hp_cur,
+                    "history": hp_hist,
+                },
+            }
+
+
+# ----------------------------------------------------------------------
+# HTTP Server
+# ----------------------------------------------------------------------
+class Handler(BaseHTTPRequestHandler):
+    node: HotpotOSBackend
+    web_dir: Path
+
+    def _json(self, payload: dict, code: int = 200) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_body(self) -> dict:
+        n = int(self.headers.get("Content-Length", "0") or 0)
+        if n <= 0:
+            return {}
+        return json.loads(self.rfile.read(n).decode("utf-8"))
+
+    def do_GET(self):  # noqa: N802
+        path = urlparse(self.path).path
+        if path == "/":
+            data = (self.web_dir / "index.html").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if path == "/api/state":
+            return self._json(self.node.get_state())
+        if path == "/api/poses":
+            return self._json({"ok": True, "poses": self.node.pose_store.list_all()})
+        if path == "/stream.mjpg":
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            last_seq = -1
+            try:
+                while True:
+                    with self.node._lock:
+                        seq = self.node._frame_seq
+                        buf = self.node._jpeg
+                    if buf is None or seq == last_seq:
+                        time.sleep(0.01)
+                        continue
+                    last_seq = seq
+                    self.wfile.write(
+                        b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(buf)
+                    )
+                    self.wfile.write(buf)
+                    self.wfile.write(b"\r\n")
+            except (BrokenPipeError, ConnectionResetError):
+                return
+        self.send_error(404)
+
+    def do_POST(self):  # noqa: N802
+        path = urlparse(self.path).path
+        try:
+            body = self._read_body()
+            if path == "/api/arm/enable":
+                ok, msg = self.node.arm_enable(body.get("speed_pct"))
+            elif path == "/api/arm/speed":
+                ok, msg = self.node.set_speed(int(body.get("speed_pct", 15)))
+            elif path == "/api/arm/clear_error":
+                ok, msg = self.node.clear_error()
+            elif path == "/api/arm/teaching":
+                ok, msg = self.node.enter_teaching()
+            elif path == "/api/arm/safe_stop":
+                ok, msg = self.node.safe_stop()
+            elif path == "/api/arm/disable":
+                ok, msg = self.node.arm_disable()
+            elif path == "/api/task/pick":
+                ok, msg = self.node.start_pick_task(body)
+            elif path == "/api/task/gripper":
+                ok, msg = self.node.start_gripper_task(float(body.get("width_mm", 75.0)), float(body.get("effort", 0.6)))
+            elif path == "/api/task/goto_pose":
+                ok, msg = self.node.start_goto_pose_task(str(body.get("name", "")), body.get("speed_pct"))
+            elif path == "/api/task/cancel":
+                ok, msg = self.node.safe_stop()
+            elif path == "/api/poses/save_current":
+                with self.node._lock:
+                    jdeg = list(self.node._joints_deg)
+                    fmm = list(self.node._flange_xyz_mm)
+                if len(jdeg) != 6:
+                    ok, msg = False, "尚未收到机械臂关节反馈"
+                else:
+                    name = str(body.get("name", "")).strip()
+                    self.node.pose_store.save(name, jdeg, flange_mm=fmm, note=str(body.get("note", "")))
+                    ok, msg = True, f"已保存当前位置「{name}」"
+            elif path == "/api/poses/update":
+                new_name = self.node.pose_store.rename_or_edit(
+                    str(body.get("name", "")),
+                    new_name=body.get("new_name"),
+                    joints_deg=body.get("joints_deg"),
+                    note=body.get("note"),
+                )
+                ok, msg = True, f"已更新位置「{new_name}」"
+            elif path == "/api/poses/delete":
+                name = str(body.get("name", ""))
+                self.node.pose_store.delete(name)
+                ok, msg = True, f"已删除位置「{name}」"
+            elif path == "/api/hotpotos/config":
+                ok, msg = self.node.save_hotpotos_config(body)
+            elif path == "/api/hotpotos/submit":
+                ok, msg = self.node.submit_hotpotos_task(int(body.get("food_tag_id", 3)))
+            elif path == "/api/hotpotos/abort":
+                ok, msg = self.node.safe_stop()
+            else:
+                self.send_error(404)
+                return
+            self._json({"ok": ok, "message": msg}, 200 if ok else 400)
+        except Exception as exc:
+            self._json({"ok": False, "message": str(exc)}, 400)
+
+    def log_message(self, fmt, *args):
+        return
+
+
+def main() -> int:
+    root = Path(__file__).resolve().parent.parent
+    ap = argparse.ArgumentParser(description="hotpotOS-backend")
+    ap.add_argument("--can", default="auto")
+    ap.add_argument("--port", type=int, default=8770)
+    ap.add_argument("--speed", type=int, default=15)
+    ap.add_argument("--handeye", type=Path, default=root / "calib" / "config" / "handeye.yaml")
+    ap.add_argument("--poses", type=Path, default=root / "config" / "saved_poses.json")
+    ap.add_argument("--hotpotos-yaml", type=Path, default=Path.home() / "hotpotos" / "config" / "planner_real.yaml")
+    args = ap.parse_args()
+
+    rclpy.init()
+    node = HotpotOSBackend(
+        can_iface=args.can,
+        handeye_yaml=args.handeye,
+        poses_json=args.poses,
+        hotpotos_yaml=args.hotpotos_yaml,
+        http_port=args.port,
+        default_speed_pct=args.speed,
+    )
+    Handler.node = node
+    Handler.web_dir = Path(__file__).with_name("web")
+
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(node)
+    spin_thread = threading.Thread(target=executor.spin, daemon=True)
+    spin_thread.start()
+
+    server = ThreadingHTTPServer((node.host, node.port), Handler)
+    server.daemon_threads = True
+
+    def _graceful_exit(_signum, _frame):
+        # 优雅退出：只停止后台任务，绝不发 EmergencyStop(0x01)，防止机械臂进 ERROR
+        node._cancel_event.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _graceful_exit)
+    signal.signal(signal.SIGINT, _graceful_exit)
+
+    try:
+        server.serve_forever()
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        node._cancel_event.set()
+        server.server_close()
+        executor.shutdown()
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

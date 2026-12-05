@@ -15,6 +15,7 @@ import rclpy
 import tf2_ros
 import yaml
 from action_msgs.msg import GoalStatus
+from control_msgs.action import FollowJointTrajectory
 from geometry_msgs.msg import Point, Pose as RosPose, PoseStamped
 from moveit_msgs.action import ExecuteTrajectory, MoveGroup
 from moveit_msgs.msg import (
@@ -37,9 +38,10 @@ from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPo
 from sensor_msgs.msg import JointState
 from shape_msgs.msg import SolidPrimitive
 from std_srvs.srv import Trigger
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 from visualization_msgs.msg import Marker, MarkerArray
 
-from hotpotter_msgs.action import ExecuteWaypoints, GoHome, MoveJoints
+from hotpotter_msgs.action import ExecuteWaypoints, GoHome, Gripper, MoveJoints
 from hotpotter_msgs.srv import GripperCmd, Transform
 
 
@@ -205,6 +207,9 @@ class ControlNode(Node):
         self.declare_parameter("max_radius_m", 0.62)
         self.declare_parameter("gripper_max_width_m", 0.08)
         self.declare_parameter("plan_only", False)
+        self.declare_parameter("use_cartesian", False)
+        self.declare_parameter("pos_tol_m", 0.010)
+        self.declare_parameter("ori_tol_rad", 0.15)
         self.declare_parameter("load_scene", True)
         self.declare_parameter("base_height_m", 0.18)
         self.declare_parameter("pot_xy", [0.36, 0.12])
@@ -220,6 +225,9 @@ class ControlNode(Node):
         self.max_radius_m = float(self.get_parameter("max_radius_m").value)
         self.gripper_max_w = float(self.get_parameter("gripper_max_width_m").value)
         self.plan_only = bool(self.get_parameter("plan_only").value)
+        self.use_cartesian = bool(self.get_parameter("use_cartesian").value)
+        self.pos_tol_m = float(self.get_parameter("pos_tol_m").value)
+        self.ori_tol_rad = float(self.get_parameter("ori_tol_rad").value)
         self.T_flange_cam = self._load_handeye(self.handeye_path)
 
         self._lock = threading.Lock()
@@ -228,6 +236,7 @@ class ControlNode(Node):
         self._active_goal: Any = None
         self._flange_buf: deque[tuple[float, np.ndarray]] = deque(maxlen=4000)
         self._latest_joints: list[float] | None = None
+        self._gripper_width_m: float = 0.0
 
         cb = ReentrantCallbackGroup()
         self.create_subscription(PoseStamped, "/arm/flange_pose", self._on_flange, 20, callback_group=cb)
@@ -240,6 +249,7 @@ class ControlNode(Node):
 
         self._move_ac = ActionClient(self, MoveGroup, "/move_action", callback_group=cb)
         self._exec_ac = ActionClient(self, ExecuteTrajectory, "/execute_trajectory", callback_group=cb)
+        self._grip_ctrl_ac = ActionClient(self, FollowJointTrajectory, "/gripper_controller/follow_joint_trajectory", callback_group=cb)
         self._cart_cli = self.create_client(GetCartesianPath, "/compute_cartesian_path", callback_group=cb)
         self._scene_cli = self.create_client(ApplyPlanningScene, "/apply_planning_scene", callback_group=cb)
         self._estop_cli = self.create_client(Trigger, "/arm/emergency_stop", callback_group=cb)
@@ -251,6 +261,7 @@ class ControlNode(Node):
             (MoveJoints, "/control/move_joints", self._exec_move_joints),
             (GoHome, "/control/go_home", self._exec_go_home),
             (ExecuteWaypoints, "/control/execute_waypoints", self._exec_waypoints),
+            (Gripper, "/control/gripper_action", self._exec_gripper),
         ):
             ActionServer(
                 self, cls, name, execute_callback=fn,
@@ -300,8 +311,15 @@ class ControlNode(Node):
         if len(msg.position) < 6:
             return
         vals = [float(msg.position[msg.name.index(j)]) for j in ARM_JOINTS] if all(j in msg.name for j in ARM_JOINTS) else [float(v) for v in msg.position[:6]]
+        gw = None
+        if all(g in msg.name for g in GRIPPER_JOINTS):
+            gw = abs(float(msg.position[msg.name.index(GRIPPER_JOINTS[0])])) + abs(
+                float(msg.position[msg.name.index(GRIPPER_JOINTS[1])])
+            )
         with self._lock:
             self._latest_joints = vals
+            if gw is not None:
+                self._gripper_width_m = gw
 
     def _lookup_flange(self, stamp: float) -> tuple[np.ndarray | None, str]:
         with self._lock:
@@ -388,10 +406,21 @@ class ControlNode(Node):
 
     def _mg_goal(self, group: str, constraints: Constraints, spd: float) -> MoveGroup.Goal:
         g = MoveGroup.Goal()
-        g.request.group_name, g.request.num_planning_attempts, g.request.allowed_planning_time = group, 5, 5.0
+        g.request.group_name, g.request.num_planning_attempts, g.request.allowed_planning_time = group, 8, 10.0
         g.request.max_velocity_scaling_factor = g.request.max_acceleration_scaling_factor = spd
-        g.request.goal_constraints = [constraints]
-        g.planning_options.plan_only = self.plan_only
+        g.request.goal_constraints, g.planning_options.plan_only = [constraints], self.plan_only
+        # 允许起始关节轻微越界自动拉回合法限位（避免 J2<0 / J3>0 触发 MoveIt 拒规划）
+        with self._lock:
+            cur = list(self._latest_joints) if self._latest_joints else None
+        if cur is not None and group == "arm":
+            limits = [(-2.60, 2.60), (0.01, 3.12), (-2.95, -0.01), (-1.80, 1.80), (-1.20, 1.20), (-3.10, 3.10)]
+            clamped = [min(max(q, lo), hi) for q, (lo, hi) in zip(cur, limits)]
+            if any(abs(a - b) > 1e-4 for a, b in zip(cur, clamped)):
+                rs = RobotState()
+                rs.is_diff = True
+                rs.joint_state.name = list(ARM_JOINTS)
+                rs.joint_state.position = clamped
+                g.request.start_state = rs
         return g
 
     # ---- Services ----
@@ -402,15 +431,77 @@ class ControlNode(Node):
             res.pose_out = p
         return res
 
+    def _run_gripper_direct(self, width_m: float, timeout_s: float = 10.0, gh=None, fb_cb=None) -> tuple[bool, bool, str]:
+        """直接下发给 /gripper_controller/follow_joint_trajectory，绕过 MoveIt OMPL 采样超时。"""
+        w = min(max(float(width_m), 0.0), self.gripper_max_w)
+        if not self._grip_ctrl_ac.wait_for_server(timeout_sec=min(timeout_s, 3.0)):
+            return False, False, "/gripper_controller 未就绪"
+        traj = JointTrajectory()
+        traj.joint_names = list(GRIPPER_JOINTS)
+        pt = JointTrajectoryPoint()
+        pt.positions = [w / 2.0, -w / 2.0]
+        pt.time_from_start.sec = 0
+        pt.time_from_start.nanosec = 500_000_000
+        traj.points = [pt]
+
+        goal = FollowJointTrajectory.Goal(trajectory=traj)
+        t0 = time.monotonic()
+        sf = self._grip_ctrl_ac.send_goal_async(goal)
+        while not sf.done():
+            if time.monotonic() - t0 > 3.0:
+                return False, False, "夹爪目标发送超时"
+            time.sleep(0.02)
+        h = sf.result()
+        if not h or not h.accepted:
+            return False, False, "夹爪目标被拒绝（检查 execute_real 或急停状态）"
+        rf = h.get_result_async()
+        while not rf.done():
+            if self._stop_event.is_set() or (gh and gh.is_cancel_requested):
+                h.cancel_goal_async()
+                return False, True, "已取消/急停"
+            if time.monotonic() - t0 > timeout_s:
+                h.cancel_goal_async()
+                return False, False, "夹爪执行超时"
+            if fb_cb:
+                fb_cb(time.monotonic() - t0)
+            time.sleep(0.05)
+        wres = rf.result()
+        if wres.status == GoalStatus.STATUS_CANCELED:
+            return False, True, "已取消"
+        if wres.status != GoalStatus.STATUS_SUCCEEDED or wres.result.error_code != FollowJointTrajectory.Result.SUCCESSFUL:
+            return False, False, f"夹爪控制器失败：{wres.result.error_string or wres.result.error_code}"
+        return True, False, "ok"
+
     def _on_gripper(self, req: GripperCmd.Request, res: GripperCmd.Response):
         w = min(max(float(req.width_m), 0.0), self.gripper_max_w)
-        c = Constraints()
-        for n, v in zip(GRIPPER_JOINTS, (w / 2.0, -w / 2.0)):
-            c.joint_constraints.append(JointConstraint(joint_name=n, position=v, tolerance_above=0.002, tolerance_below=0.002, weight=1.0))
         self._stop_event.clear()
-        ok, _, msg = self._run_moveit(self._move_ac, self._mg_goal("gripper", c, 0.5), 10.0, "gripper")
+        ok, _, msg = self._run_gripper_direct(w, 10.0)
         res.success, res.message = ok, f"夹爪 {w*1000:.1f}mm: {msg}"
         return res
+
+    def _exec_gripper(self, gh):
+        res = Gripper.Result()
+        with self._motion_lock:
+            w = min(max(float(gh.request.width_m), 0.0), self.gripper_max_w)
+            self._stop_event.clear()
+
+            def publish_fb(elapsed: float) -> None:
+                with self._lock:
+                    cw = self._gripper_width_m
+                gh.publish_feedback(Gripper.Feedback(current_width_m=float(cw), elapsed_sec=float(elapsed)))
+
+            ok, canceled, msg = self._run_gripper_direct(w, 10.0, gh=gh, fb_cb=publish_fb)
+            with self._lock:
+                res.actual_width_m = float(self._gripper_width_m)
+            res.success = ok
+            res.message = f"夹爪 {w*1000:.1f}mm: {msg}"
+            if canceled:
+                gh.canceled()
+            elif ok:
+                gh.succeed()
+            else:
+                gh.abort()
+            return res
 
     def _on_stop(self, _req: Trigger.Request, res: Trigger.Response):
         self._stop_event.set()
@@ -491,8 +582,8 @@ class ControlNode(Node):
             spd = self._clamp_spd(req.speed_ratio)
             self._stop_event.clear()
 
-            # 1. 优先笛卡尔直线规划
-            if self._cart_cli.wait_for_service(timeout_sec=2.0):
+            # 1. 可选笛卡尔直线规划（默认关闭，直接走 OMPL）
+            if self.use_cartesian and self._cart_cli.wait_for_service(timeout_sec=2.0):
                 cr = GetCartesianPath.Request(
                     group_name="arm", link_name=self.ee_link, max_step=0.01,
                     jump_threshold=0.0, avoid_collisions=True,
@@ -520,13 +611,22 @@ class ControlNode(Node):
                         (gh.canceled if canceled else (gh.succeed if ok else gh.abort))()
                         return res
 
-            # 2. 回退 OMPL 逐点避障规划
+            # 2. OMPL 逐点避障规划（放宽位置/姿态容差）
             for i, ps in enumerate(resolved):
                 c = Constraints()
                 pc = PositionConstraint(link_name=self.ee_link, weight=1.0)
                 pc.header.frame_id = self.base_frame
-                pc.constraint_region = BoundingVolume(primitives=[SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[0.005])], primitive_poses=[ps.pose])
-                oc = OrientationConstraint(link_name=self.ee_link, orientation=ps.pose.orientation, absolute_x_axis_tolerance=0.03, absolute_y_axis_tolerance=0.03, absolute_z_axis_tolerance=0.03, weight=1.0)
+                pc.constraint_region = BoundingVolume(
+                    primitives=[SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[self.pos_tol_m])],
+                    primitive_poses=[ps.pose],
+                )
+                oc = OrientationConstraint(
+                    link_name=self.ee_link, orientation=ps.pose.orientation,
+                    absolute_x_axis_tolerance=self.ori_tol_rad,
+                    absolute_y_axis_tolerance=self.ori_tol_rad,
+                    absolute_z_axis_tolerance=max(self.ori_tol_rad, 0.25),
+                    weight=1.0,
+                )
                 oc.header.frame_id = self.base_frame
                 c.position_constraints.append(pc)
                 c.orientation_constraints.append(oc)

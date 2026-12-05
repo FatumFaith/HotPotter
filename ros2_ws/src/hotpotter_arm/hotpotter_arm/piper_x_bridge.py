@@ -55,7 +55,7 @@ class PiperXBridgeNode(Node):
         self.declare_parameter("can_iface", "auto")
         self.declare_parameter("execute_real", False)
         self.declare_parameter("speed_pct", 15)
-        self.declare_parameter("max_start_diff_deg", 8.0)
+        self.declare_parameter("max_start_diff_deg", 20.0)
 
         raw_can = str(self.get_parameter("can_iface").value)
         self.can_iface = detect_usb_can() if raw_can in ("", "auto") else raw_can
@@ -290,6 +290,7 @@ class PiperXBridgeNode(Node):
         w = max(0.0, min(0.10, abs(float(m.get("gripper_joint1", 0.0))) + abs(float(m.get("gripper_joint2", 0.0)))))
         try:
             with self._can_lock:
+                self.piper.ModeCtrl(0x01, 0x01, self.speed_pct, 0x00)
                 self.piper.GripperCtrl(int(round(w * 1e6)), 1000, 0x01, 0)
             time.sleep(0.5)
             res.error_code = FollowJointTrajectory.Result.SUCCESSFUL

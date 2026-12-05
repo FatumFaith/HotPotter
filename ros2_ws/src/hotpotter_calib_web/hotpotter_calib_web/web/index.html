@@ -27,6 +27,8 @@
   button:hover { border-color: #3a4654; background: #2a3441; }
   button.primary { background: #1d4f82; border-color: #2b6cae; }
   button.primary:hover { background: #23608f; }
+  button.danger { background: #6b2020; border-color: #9e3333; color: #fff; }
+  button.danger:hover { background: #852828; }
   button:disabled { opacity: .45; cursor: not-allowed; }
   table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   th, td { text-align: left; padding: 5px 6px; border-bottom: 1px solid var(--line); }
@@ -47,6 +49,7 @@
   <span class="pill" id="pill-img">视频 —</span>
   <span class="pill" id="pill-det">检测服务 —</span>
   <span class="pill" id="pill-arm">机械臂 —</span>
+  <span class="pill" id="pill-mode">模式 —</span>
   <span class="spacer"></span>
   <span class="pill" id="pill-target">靶标 tag —</span>
 </header>
@@ -61,6 +64,9 @@
       <button id="btn-solve">解算</button>
       <button id="btn-save">保存 yaml</button>
       <button id="btn-reset">清空会话</button>
+      <button id="btn-recover">解除急停</button>
+      <button id="btn-enable">使能 CAN</button>
+      <button class="danger" id="btn-stop">急停 STOP</button>
     </div>
     <div id="msg"></div>
   </section>
@@ -69,6 +75,10 @@
     <div class="card" style="margin-bottom:16px">
       <h2>当前状态</h2>
       <div class="kv">
+        <div>臂状态</div><div class="mono" id="arm-state">—</div>
+        <div>控制模式</div><div class="mono" id="arm-mode">—</div>
+        <div>限位检查</div><div class="mono" id="arm-limit">—</div>
+        <div>夹爪 / 电机</div><div class="mono" id="arm-extra">—</div>
         <div>关节 (°)</div><div class="mono" id="joints">—</div>
         <div>法兰位置</div><div class="mono" id="flange-pos">—</div>
         <div>法兰姿态</div><div class="mono" id="flange-rpy">—</div>
@@ -124,6 +134,24 @@ async function refresh() {
   const armOk = s.joints_deg.length === 6 && s.flange;
   $("pill-arm").textContent = armOk ? "机械臂 ●" : "机械臂 —";
   $("pill-arm").className = "pill " + (armOk ? "ok" : "err");
+
+  if (s.arm_status) {
+    const a = s.arm_status;
+    const isNormal = a.arm_status === 0 && !a.estop;
+    $("pill-mode").textContent = `${a.ctrl_mode_name} / ${a.arm_status_name}`;
+    $("pill-mode").className = "pill " + (isNormal && a.ctrl_mode === 1 ? "ok" : "err");
+    $("arm-state").textContent = a.arm_status_name + (a.estop ? " (软急停)" : "") + (a.execute_real ? " [实机]" : " [只读]");
+    $("arm-state").style.color = isNormal ? "#45c07a" : "#e05c5c";
+    $("arm-mode").textContent = `${a.ctrl_mode_name} (${a.can || "can"})`;
+    $("arm-mode").style.color = a.ctrl_mode === 1 ? "#45c07a" : "#e0a040";
+    const lw = a.limit_warnings || [];
+    $("arm-limit").textContent = lw.length ? lw.join("；") : "正常 ✓";
+    $("arm-limit").style.color = lw.length ? "#e05c5c" : "#45c07a";
+    $("arm-extra").textContent = `夹爪 ${a.gripper_mm ?? "-"} mm | 使能 ${a.enabled_count}/${a.enabled_total}`;
+  } else {
+    $("pill-mode").textContent = "模式 —";
+    $("pill-mode").className = "pill";
+  }
 
   const seen = s.last_det && s.last_det.ids.includes(s.target_tag_id);
   $("pill-target").textContent = `靶标 tag ${s.target_tag_id} ` + (seen ? "●" : "○");
@@ -210,6 +238,21 @@ $("btn-reset").onclick = async () => {
   say(r.message, r.ok);
   $("calib-box").classList.remove("show");
   refresh(); refreshSamples();
+};
+$("btn-recover").onclick = async () => {
+  const r = await api("/api/arm/recover", "POST");
+  say(r.message, r.ok);
+  refresh();
+};
+$("btn-enable").onclick = async () => {
+  const r = await api("/api/arm/enable", "POST");
+  say(r.message, r.ok);
+  refresh();
+};
+$("btn-stop").onclick = async () => {
+  const r = await api("/api/arm/stop", "POST");
+  say(r.message, r.ok);
+  refresh();
 };
 
 document.addEventListener("keydown", (e) => {

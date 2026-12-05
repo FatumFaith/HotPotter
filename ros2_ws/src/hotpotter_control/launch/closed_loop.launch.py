@@ -85,7 +85,17 @@ def generate_launch_description():
                 "speed_pct": LaunchConfiguration("speed_pct"),
             }],
         ),
-        Node(package="moveit_ros_move_group", executable="move_group", output="screen", parameters=[mc.to_dict(), {"publish_robot_description_semantic": True}]),
+        Node(
+            package="moveit_ros_move_group", executable="move_group", output="screen",
+            parameters=[
+                mc.to_dict(),
+                {
+                    "publish_robot_description_semantic": True,
+                    "start_state_max_bounds_error": 0.35,
+                    "ompl.start_state_max_bounds_error": 0.35,
+                },
+            ],
+        ),
         Node(
             package="tf2_ros", executable="static_transform_publisher", name="flange_to_camera_tf",
             arguments=[*_handeye_tf(handeye), "--frame-id", "flange_link", "--child-frame-id", "camera_color_optical_frame"],
