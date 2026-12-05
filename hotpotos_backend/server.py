@@ -268,9 +268,10 @@ class BackendConfigStore:
         "close_mm": 10.0,
         "pot_tag_id": 2,
         "active_pot_target_id": "",
-        "ros_topdown_rpy_deg": [180.0, 0.0, -90.0],
+        "ros_topdown_rpy_deg": [180.0, 0.0, 0.0],
         "ros_force_topdown": True,
-        "ros_auto_yaw": True,
+        "ros_auto_yaw": False,
+        "ros_follow_tag_yaw": True,
         "cam_guard_enabled": True,
         "cam_auto_exposure": False,
         "cam_exposure": 60,
@@ -330,6 +331,8 @@ class BackendConfigStore:
                 self.data["ros_force_topdown"] = bool(patch["ros_force_topdown"])
             if "ros_auto_yaw" in patch:
                 self.data["ros_auto_yaw"] = bool(patch["ros_auto_yaw"])
+            if "ros_follow_tag_yaw" in patch:
+                self.data["ros_follow_tag_yaw"] = bool(patch["ros_follow_tag_yaw"])
             if "ros_topdown_rpy_deg" in patch and isinstance(patch["ros_topdown_rpy_deg"], list) and len(patch["ros_topdown_rpy_deg"]) == 3:
                 self.data["ros_topdown_rpy_deg"] = [round(float(v), 2) for v in patch["ros_topdown_rpy_deg"]]
             if "cam_guard_enabled" in patch:
@@ -1650,8 +1653,8 @@ class HotpotOSBackend(Node):
             try:
                 cfg = self.cfg_store.get_all()
                 force_td = bool(cfg.get("ros_force_topdown", True))
-                auto_yaw = bool(cfg.get("ros_auto_yaw", True))
-                td_rpy = tuple(float(v) for v in cfg.get("ros_topdown_rpy_deg", [180.0, 0.0, -90.0]))
+                follow_tag_yaw = bool(cfg.get("ros_follow_tag_yaw", True))
+                td_rpy = tuple(float(v) for v in cfg.get("ros_topdown_rpy_deg", [180.0, 0.0, 0.0]))
                 grasp_z = float(cfg.get("grasp_z_m", 0.03))
                 pre_z = float(cfg.get("pre_z_m", 0.02))
                 lift_z = float(cfg.get("lift_z_m", 0.04))
@@ -1722,10 +1725,11 @@ class HotpotOSBackend(Node):
 
                 resolved: list[PoseStamped] = []
                 for idx, (xyz, R_wp) in enumerate(parsed):
-                    # AprilTag 的 +Z 朝上，统一转为指尖竖直向下；开启 ros_auto_yaw 时让 Yaw 顺着臂平面 atan2(y,x)，避免 J4 扭转超限
+                    # 保持指尖竖直向下 (Roll=180°, Pitch=0°)，同时严格跟随目标位姿的水平朝向 Yaw（保证滤网挂边与锅沿对齐！）
                     if force_td or float(R_wp[2, 2]) > 0.0:
-                        if auto_yaw:
-                            yaw_deg = math.degrees(math.atan2(xyz[1], xyz[0]))
+                        if follow_tag_yaw and math.hypot(float(R_wp[0, 0]), float(R_wp[1, 0])) > 0.15:
+                            wp_yaw_deg = math.degrees(math.atan2(float(R_wp[1, 0]), float(R_wp[0, 0])))
+                            yaw_deg = ((wp_yaw_deg + td_rpy[2] + 180.0) % 360.0) - 180.0
                             rpy = (td_rpy[0], td_rpy[1], yaw_deg)
                         else:
                             rpy = td_rpy
