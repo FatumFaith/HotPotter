@@ -1663,8 +1663,8 @@ class HotpotOSBackend(Node):
                     release_z = max(rz + place_z, self.min_z_m)
                     above_pot_z = release_z + max(pot_above_z, 0.01)
                     parsed[0][0][2] = max(fz, release_z + lift_z)
-                    parsed[1][0] = [rx, ry, above_pot_z]
-                    parsed[2][0] = [rx, ry, release_z]
+                    parsed[1][0][:] = [rx, ry, above_pot_z]
+                    parsed[2][0][:] = [rx, ry, release_z]
                     self._log_task(
                         f"[ROS Action] MOVE_TO_POT：先到锅上方 +{pot_above_z*1000:.0f}mm (Z={above_pot_z*1000:.1f}mm)，再垂直下放至 Z={release_z*1000:.1f}mm"
                     )
