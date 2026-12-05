@@ -1174,6 +1174,8 @@ class HotpotOSBackend(Node):
             return False, "请填写该放置位置的 ID / 名称（如：清汤锅 / slot_1）", None
         if int(pot_tag_id) == int(target_tag_id):
             return False, "锅 tag ID 与目标 tag ID 不能相同", None
+        if not (-0.15 <= float(z_offset_m) <= 0.25):
+            return False, f"释放额外高度偏置 Z={z_offset_m}m 超出合理范围 (-0.15 ~ 0.25 米)，请检查是否把 Tag ID 填错到了 Z 偏置框！", None
 
         n_need = max(1, min(15, int(samples)))
         ts_list: list[np.ndarray] = []
@@ -1442,27 +1444,65 @@ class HotpotOSBackend(Node):
                 self._task_state["logs"].append(f"[HotpotOS] {line}")
                 self._task_state["logs"] = self._task_state["logs"][-40:]
 
-    def read_pot_slots_occupied(self) -> dict[str, int]:
+    def _read_pot_slots_state(self) -> dict:
         if not self.pot_slots_state_path.is_file():
-            return {}
+            return {"occupied": {}, "priority": [], "forced_slot_id": ""}
         try:
             raw = json.loads(self.pot_slots_state_path.read_text(encoding="utf-8"))
-            occ = raw.get("occupied", {}) if isinstance(raw, dict) else {}
-            return {str(k): int(v) for k, v in occ.items()}
+            if not isinstance(raw, dict):
+                return {"occupied": {}, "priority": [], "forced_slot_id": ""}
+            occ = raw.get("occupied", {})
+            prio = raw.get("priority", [])
+            return {
+                "occupied": {str(k): int(v) for k, v in occ.items()} if isinstance(occ, dict) else {},
+                "priority": [str(x) for x in prio] if isinstance(prio, list) else [],
+                "forced_slot_id": str(raw.get("forced_slot_id", "") or "").strip(),
+            }
         except Exception:
-            return {}
+            return {"occupied": {}, "priority": [], "forced_slot_id": ""}
+
+    def _write_pot_slots_state(self, st: dict) -> None:
+        self.pot_slots_state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.pot_slots_state_path.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def read_pot_slots_occupied(self) -> dict[str, int]:
+        return self._read_pot_slots_state()["occupied"]
+
+    def get_ordered_pot_targets(self) -> tuple[list[dict], list[str], dict[str, int]]:
+        all_items = self.pot_target_store.list_all()
+        by_id = {it["id"]: it for it in all_items}
+        st = self._read_pot_slots_state()
+        prio = [sid for sid in st["priority"] if sid in by_id]
+        for it in all_items:
+            if it["id"] not in prio:
+                prio.append(it["id"])
+        ordered = [by_id[sid] for sid in prio]
+        occ = {k: v for k, v in st["occupied"].items() if k in by_id}
+        return ordered, prio, occ
+
+    def set_pot_slot_priority(self, priority: list[str]) -> tuple[bool, str]:
+        all_ids = [it["id"] for it in self.pot_target_store.list_all()]
+        cleaned = [str(x).strip() for x in priority if str(x).strip() in all_ids]
+        for sid in all_ids:
+            if sid not in cleaned:
+                cleaned.append(sid)
+        st = self._read_pot_slots_state()
+        st["priority"] = cleaned
+        self._write_pot_slots_state(st)
+        return True, f"已保存锅位优先级表：{' → '.join(cleaned)}"
 
     def reset_pot_slots(self, slot_id: str = "") -> tuple[bool, str]:
-        occ = self.read_pot_slots_occupied()
+        st = self._read_pot_slots_state()
+        occ = st["occupied"]
         sid = str(slot_id or "").strip()
         if sid:
             occ.pop(sid, None)
             msg = f"已将锅位「{sid}」重置为空闲"
         else:
-            occ = {}
+            st["occupied"] = {}
+            st["forced_slot_id"] = ""
             msg = "已将全部锅位重置为空闲"
-        self.pot_slots_state_path.parent.mkdir(parents=True, exist_ok=True)
-        self.pot_slots_state_path.write_text(json.dumps({"occupied": occ}, ensure_ascii=False, indent=2), encoding="utf-8")
+        self._write_pot_slots_state(st)
         return True, msg
 
     def read_hotpotos_config(self) -> dict:
@@ -1555,10 +1595,16 @@ class HotpotOSBackend(Node):
         except Exception as exc:
             return False, str(exc)
         pt_id = str(pot_target_id or "").strip()
-        if pt_id and action == "place":
-            ok, msg = self.apply_pot_target_to_hotpotos(pt_id)
-            if not ok:
-                return False, msg
+        if action == "place":
+            st = self._read_pot_slots_state()
+            if pt_id:
+                ok, msg = self.apply_pot_target_to_hotpotos(pt_id)
+                if not ok:
+                    return False, msg
+                st["forced_slot_id"] = pt_id
+            else:
+                st["forced_slot_id"] = ""
+            self._write_pot_slots_state(st)
         if self.hotpotos_submit_pub.get_subscription_count() <= 0:
             return False, "HotpotOS Task Manager 未在线（请先启动 python3 -m hotpotos.real_task_manager）"
         tid = str(uuid.uuid4())
@@ -1901,8 +1947,9 @@ class HotpotOSBackend(Node):
                 "config": self.cfg_store.get_all(),
                 "camera": dict(self._cam_live),
                 "poses": self.pose_store.list_all(),
-                "pot_targets": self.pot_target_store.list_all(),
-                "pot_slots_occupied": self.read_pot_slots_occupied(),
+                "pot_targets": self.get_ordered_pot_targets()[0],
+                "pot_slot_priority": self.get_ordered_pot_targets()[1],
+                "pot_slots_occupied": self.get_ordered_pot_targets()[2],
                 "hotpotos": {
                     "task_manager_online": self.hotpotos_submit_pub.get_subscription_count() > 0,
                     "config": self.read_hotpotos_config(),
@@ -2047,6 +2094,8 @@ class Handler(BaseHTTPRequestHandler):
                 ok, msg = self.node.apply_pot_target_to_hotpotos(str(body.get("id", "")))
             elif path == "/api/pot_slots/reset":
                 ok, msg = self.node.reset_pot_slots(str(body.get("id", "")))
+            elif path == "/api/pot_slots/priority":
+                ok, msg = self.node.set_pot_slot_priority(list(body.get("priority", [])))
             elif path == "/api/hotpotos/config":
                 ok, msg = self.node.save_hotpotos_config(body)
             elif path == "/api/hotpotos/submit":

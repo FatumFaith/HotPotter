@@ -118,7 +118,7 @@
         <span style="font-size:12px;color:var(--muted)">食材Tag</span>
         <input type="number" id="hp-submit-tag" value="3" min="0" style="width:58px">
         <span style="font-size:12px;color:var(--muted)">锅目标</span>
-        <select id="hp-submit-pot-target" style="width:118px"><option value="">自动最远空闲</option></select>
+        <select id="hp-submit-pot-target" style="width:126px"><option value="">按优先级自动选</option></select>
         <button class="primary sm" id="btn-hp-submit">下锅任务</button>
         <button class="warn sm" id="btn-hp-retrieve">取出任务</button>
         <button class="danger sm" id="btn-hp-abort">终止</button>
@@ -514,13 +514,16 @@ $("btn-run-goto").onclick = async () => {
 $("btn-pt-survey").onclick = async () => {
   const id = $("pt-id").value.trim();
   if (!id) return toast("请输入放置目标 ID / 名称", false);
+  const potRaw = $("pt-pot-tag").value.trim();
+  const tgtRaw = $("pt-tgt-tag").value.trim();
+  if (potRaw === "" || tgtRaw === "") return toast("请填写锅基准 Tag ID 和目标 Tag ID（不能为空）", false);
   toast("正在采集两 Tag 相对变换，请保持画面稳定...");
   const r = await post("/api/pot_targets/survey", {
     id,
-    pot_tag_id: Number($("pt-pot-tag").value),
-    target_tag_id: Number($("pt-tgt-tag").value),
-    z_offset_m: Number($("pt-z-off").value),
-    samples: Number($("pt-samples").value),
+    pot_tag_id: Number(potRaw),
+    target_tag_id: Number(tgtRaw),
+    z_offset_m: Number($("pt-z-off").value || 0),
+    samples: Number($("pt-samples").value || 5),
   });
   toast(r.message, r.ok);
   if (r.ok) $("pt-id").value = "";
@@ -665,7 +668,7 @@ function renderPotTargets(targets, activeId = "", occupied = {}) {
   const opts = targets.map((t) => `<option value="${t.id}">${t.id} (tag${t.pot_tag_id}→${t.target_tag_id})</option>`).join("");
   $("pk-place-pot").innerHTML = `<option value="">不使用锅测绘目标</option>` + opts;
   $("hp-pot-target").innerHTML = `<option value="">保持当前 tag_to_release 不变</option>` + opts;
-  $("hp-submit-pot-target").innerHTML = `<option value="">自动最远空闲</option>` + opts;
+  $("hp-submit-pot-target").innerHTML = `<option value="">按优先级自动选</option>` + opts;
   if (targets.some((t) => t.id === curPk)) $("pk-place-pot").value = curPk;
   if (targets.some((t) => t.id === curHp)) $("hp-pot-target").value = curHp;
   if (targets.some((t) => t.id === curSub)) $("hp-submit-pot-target").value = curSub;
@@ -676,20 +679,43 @@ function renderPotTargets(targets, activeId = "", occupied = {}) {
     tbody.innerHTML = `<tr><td colspan="3" style="color:var(--muted);text-align:center">暂无已测绘锅目标（将目标 Tag 放锅内，画面同时看到两 Tag 后点击测绘）</td></tr>`;
     return;
   }
-  targets.forEach((t) => {
+  const ids = targets.map((x) => x.id);
+  targets.forEach((t, idx) => {
     const tr = document.createElement("tr");
     const zNote = t.z_offset_m ? ` (+z=${(t.z_offset_m * 1000).toFixed(0)}mm)` : "";
     const occTag = occupied[t.id];
     const occBadge = occTag !== undefined
       ? `<span class="pill err" style="margin-left:4px;font-size:10px">占用:tag${occTag}</span>`
       : `<span class="pill ok" style="margin-left:4px;font-size:10px">空闲</span>`;
-    tr.innerHTML = `<td class="mono"><b>${t.id}</b>${occBadge}</td><td class="mono">tag${t.pot_tag_id}→${t.target_tag_id} | [${t.position_mm.join(", ")}]${zNote}</td>`;
+    tr.innerHTML = `<td class="mono"><span style="color:var(--muted)">#${idx + 1}</span> <b>${t.id}</b>${occBadge}</td><td class="mono">tag${t.pot_tag_id}→${t.target_tag_id} | [${t.position_mm.join(", ")}]${zNote}</td>`;
     const td = document.createElement("td");
     td.className = "row";
     td.style.gap = "4px";
 
+    const bUp = document.createElement("button");
+    bUp.className = "sm"; bUp.textContent = "↑"; bUp.title = "提高优先级";
+    bUp.disabled = idx === 0;
+    bUp.onclick = async () => {
+      const next = [...ids];
+      [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+      const r = await post("/api/pot_slots/priority", { priority: next });
+      toast(r.message, r.ok);
+      refresh();
+    };
+
+    const bDn = document.createElement("button");
+    bDn.className = "sm"; bDn.textContent = "↓"; bDn.title = "降低优先级";
+    bDn.disabled = idx === ids.length - 1;
+    bDn.onclick = async () => {
+      const next = [...ids];
+      [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
+      const r = await post("/api/pot_slots/priority", { priority: next });
+      toast(r.message, r.ok);
+      refresh();
+    };
+
     const bSync = document.createElement("button");
-    bSync.className = "sm ok"; bSync.textContent = "设为目标";
+    bSync.className = "sm ok"; bSync.textContent = "同步";
     bSync.title = "同步到 HotpotOS planner_real.yaml";
     bSync.onclick = async () => {
       const r = await post("/api/pot_targets/apply", { id: t.id });
@@ -716,7 +742,7 @@ function renderPotTargets(targets, activeId = "", occupied = {}) {
       refresh();
     };
 
-    td.append(bSync, bRen, bDel);
+    td.append(bUp, bDn, bSync, bRen, bDel);
     tr.appendChild(td);
     tbody.appendChild(tr);
   });
