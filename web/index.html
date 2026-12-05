@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HotPotter · Gemini 305</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1015;--panel:#121a23;--line:#253341;--text:#e9f0f7;--muted:#8fa3b6;--mint:#71e1bf}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 15% 0,#172a35 0,transparent 50%),var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;min-height:100vh}button,a{font:inherit}button{cursor:pointer}.wrap{max-width:1600px;margin:auto;padding:28px 36px}header{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:30px}.brand{display:flex;gap:12px;align-items:center}.logo{width:42px;height:42px;border:1px solid #71e1bf66;border-radius:12px;display:grid;place-items:center;color:var(--mint);font-size:25px}.brand strong{font-size:17px;letter-spacing:3px}.small{font-size:12px;color:var(--muted);letter-spacing:1px}.pill{padding:6px 12px;border-radius:30px;border:1px solid var(--line);font-size:12px;display:inline-flex;gap:8px;align-items:center}.dot{height:7px;width:7px;border-radius:50%;background:#e5ac57}.live .dot{background:var(--mint);box-shadow:0 0 12px #71e1bf66}h1{font-size:30px;font-weight:580;letter-spacing:-.7px;margin:0 0 6px}.intro{display:flex;justify-content:space-between;gap:20px;align-items:end;margin-bottom:24px}.intro p{margin:0;color:var(--muted)}.button{background:#1a2733;border:1px solid #34485a;color:var(--text);padding:9px 15px;border-radius:8px;display:inline-flex;align-items:center;gap:8px;text-decoration:none}.button:hover{background:#243849}.stats{display:grid;grid-template-columns:repeat(4,1fr);border:1px solid var(--line);border-radius:12px;overflow:hidden;margin-bottom:22px;background:#111a22b3}.stat{padding:16px 22px;border-right:1px solid var(--line)}.stat:last-child{border:0}.stat label{display:block;color:var(--muted);font-size:11px;letter-spacing:1px;margin-bottom:5px}.stat b{font-size:22px;font-weight:500;font-variant-numeric:tabular-nums}.stat span{color:var(--muted);font-size:12px;margin-left:6px}.views{display:grid;grid-template-columns:1fr 1fr;gap:20px}.card{overflow:hidden;border:1px solid var(--line);background:var(--panel);border-radius:12px}.cardtop,.cardfoot{display:flex;justify-content:space-between;gap:12px;align-items:center;padding:14px 17px}.cardtop strong{font-weight:550}.tag{font:11px ui-monospace,monospace;color:var(--muted);margin-left:10px}.icon{border:0;background:transparent;color:var(--muted);padding:3px 7px;border-radius:5px}.icon:hover{color:white;background:#ffffff12}.stage{position:relative;background:#05080b;aspect-ratio:4/3;overflow:hidden}.stage img{width:100%;height:100%;object-fit:contain;display:block}.stage.depth{cursor:crosshair}.cover{position:absolute;inset:0;display:none;align-items:center;justify-content:center;background:#081019db;color:var(--muted);flex-direction:column;gap:10px}.offline .cover{display:flex}.spinner{width:22px;height:22px;border:2px solid #263b4c;border-top-color:var(--mint);border-radius:50%;animation:spin 1s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}.marker{position:absolute;left:50%;top:50%;width:22px;height:22px;transform:translate(-50%,-50%);border:1px solid #ffffffb0;border-radius:50%;pointer-events:none;filter:drop-shadow(0 0 2px black)}.marker:after,.marker:before{content:"";position:absolute;background:white;left:50%;top:50%;transform:translate(-50%,-50%)}.marker:after{width:30px;height:1px}.marker:before{height:30px;width:1px}.cardfoot{min-height:58px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}.download{color:#b8cad9;text-decoration:none;border-bottom:1px solid #435666}.legend{display:flex;align-items:center;gap:8px;font:11px ui-monospace,monospace}.gradient{height:6px;width:95px;border-radius:5px;background:linear-gradient(90deg,#901003,#f9a529,#b9f739,#22b9c8,#4050ba,#30123b)}.note{margin-top:20px;color:var(--muted);font-size:12px;display:flex;justify-content:space-between;gap:14px;flex-wrap:wrap}.note code{color:#b8cad9}.distance{color:var(--mint);font-weight:600;font-variant-numeric:tabular-nums}.card:fullscreen{border:0;border-radius:0;padding:0;background:#05080b}.card:fullscreen .stage{height:calc(100vh - 112px);aspect-ratio:auto}.card:fullscreen .cardtop,.card:fullscreen .cardfoot{background:#121a23}.error{color:#f2b96b}button:focus-visible,a:focus-visible{outline:2px solid var(--mint);outline-offset:3px}@media(max-width:850px){.wrap{padding:20px 16px}.views{grid-template-columns:1fr}.stat{padding:12px}.stat b{font-size:18px}.intro{align-items:center}h1{font-size:25px}.tag{display:none}}@media(max-width:480px){.stats{grid-template-columns:1fr 1fr}.stat:nth-child(2){border-right:0}.stat:nth-child(-n+2){border-bottom:1px solid var(--line)}.brand strong{font-size:14px}.intro p{font-size:12px}.button{font-size:12px;padding:9px}.legend .gradient{width:55px}}
+</style><style>
+.controls{border:1px solid var(--line);border-radius:12px;background:#111a22b3;padding:16px 22px;margin-bottom:22px}
+.ctitle{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}
+.ctitle strong{font-size:14px;letter-spacing:.5px}
+.cgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px 26px}
+.switch,.slider{display:flex;align-items:center;gap:10px;font-size:13px;color:var(--muted)}
+.switch input{accent-color:#71e1bf;width:16px;height:16px;cursor:pointer}
+.slider span{min-width:56px}
+.slider input[type=range]{flex:1;accent-color:#71e1bf;cursor:pointer;min-width:80px}
+.slider input[type=range]:disabled{opacity:.35;cursor:not-allowed}
+.slider b{min-width:52px;text-align:right;color:var(--text);font-variant-numeric:tabular-nums;font-weight:500}
+.controls.disabled{opacity:.55}
+</style></head><body class="offline"><main class="wrap">
+<header><div class="brand"><div class="logo" aria-hidden="true">⌖</div><div><strong>HOTPOTTER</strong><div class="small">CAMERA WORKSPACE</div></div></div><div class="pill" id="connection" role="status"><i class="dot"></i><span id="connectionText">正在连接</span></div></header>
+<div class="intro"><div><h1>Gemini 305 实时视野</h1><p>彩色与深度，尽在眼前。</p></div><button class="button" id="pause" type="button">Ⅱ 暂停预览</button></div>
+<div class="stats"><div class="stat"><label>采集帧率</label><b id="fps">—</b><span>FPS</span></div><div class="stat"><label>深度分辨率</label><b id="resolution">640 × 480</b></div><div class="stat"><label>最近帧距今</label><b id="age">—</b><span>ms</span></div><div class="stat"><label>选中点距离</label><b id="distance">—</b><span>m</span></div></div>
+<div class="views">
+<section class="card" id="colorCard"><div class="cardtop"><div><strong>彩色画面</strong><span class="tag">RGB · MJPEG</span></div><button class="icon fullscreen" data-target="colorCard" title="全屏彩色画面" aria-label="全屏彩色画面">⛶</button></div><div class="stage"><img id="colorImage" alt="Gemini 305 实时彩色画面"><div class="cover"><div class="spinner"></div><span>等待相机画面</span></div></div><div class="cardfoot"><span>原始彩色视角</span><a class="download" href="/snapshot/color.jpg" download="gemini305-color.jpg">保存当前帧 ↗</a></div></section>
+<section class="card" id="depthCard"><div class="cardtop"><div><strong>深度画面</strong><span class="tag">DEPTH · Y16</span></div><button class="icon fullscreen" data-target="depthCard" title="全屏深度画面" aria-label="全屏深度画面">⛶</button></div><div class="stage depth" id="depthStage"><img id="depthImage" alt="Gemini 305 实时深度伪彩画面"><div class="marker" id="marker"></div><div class="cover"><div class="spinner"></div><span>等待深度数据</span></div></div><div class="cardfoot"><div class="legend"><span>0.2 m</span><div class="gradient"></div><span>5.0 m</span></div><a class="download" href="/snapshot/depth.jpg" download="gemini305-depth.jpg">保存当前帧 ↗</a></div></section>
+</div><section class="controls" id="controls">
+<div class="ctitle"><strong>相机参数</strong><span class="small" id="camHint">读取中…</span></div>
+<div class="cgrid">
+<label class="switch"><input type="checkbox" id="autoExposure"><span>自动曝光</span></label>
+<label class="slider"><span>曝光</span><input type="range" id="exposure" min="1" max="100" step="1" value="1"><b id="exposureVal">—</b></label>
+<label class="slider"><span>增益</span><input type="range" id="gain" min="0" max="100" step="1" value="0"><b id="gainVal">—</b></label>
+<label class="switch"><input type="checkbox" id="autoWb"><span>自动白平衡</span></label>
+<label class="slider"><span>白平衡</span><input type="range" id="wb" min="2000" max="8000" step="50" value="4600"><b id="wbVal">—</b></label>
+</div></section><div class="note"><span id="deviceInfo">等待设备信息…</span><span>点击深度图测距 · 黑色表示无有效深度 · 深度已硬件D2C对齐到彩色视角</span></div><div class="note"><span id="probeInfo">当前测距点：画面中心</span><span>按空格暂停 / 继续</span></div>
+</main><script>
+'use strict';
+const $ = id => document.getElementById(id);
+let paused=false, connected=false, point={x:.5,y:.5}, polling=false;
+function streams(){for(const name of ['color','depth']) $(name+'Image').src='/stream/'+name+'?t='+Date.now();}
+function togglePause(){if(!connected&&!paused)return; paused=!paused;for(const name of ['color','depth'])$(name+'Image').src=paused?'/snapshot/'+name+'.jpg?t='+Date.now():'/stream/'+name+'?t='+Date.now();$('pause').textContent=paused?'▶ 继续预览':'Ⅱ 暂停预览';}
+$('pause').addEventListener('click',togglePause);
+document.addEventListener('keydown',e=>{if(e.code==='Space'&&e.target===document.body){e.preventDefault();togglePause();}});
+for(const b of document.querySelectorAll('.fullscreen'))b.addEventListener('click',()=>{if(document.fullscreenElement)document.exitFullscreen();else $(b.dataset.target).requestFullscreen().catch(()=>{});});
+$('depthStage').addEventListener('click',event=>{if(!connected||paused)return;const r=$('depthImage').getBoundingClientRect(),w=Math.min(r.width,r.height*4/3),h=w*3/4,ox=(r.width-w)/2,oy=(r.height-h)/2;const x=(event.clientX-r.left-ox)/w,y=(event.clientY-r.top-oy)/h;if(x<0||x>1||y<0||y>1)return;point={x,y};$('marker').style.left=(ox+x*w)/r.width*100+'%';$('marker').style.top=(oy+y*h)/r.height*100+'%';probe();});
+async function getJSON(url){const r=await fetch(url,{cache:'no-store',signal:AbortSignal.timeout(2500)});if(!r.ok)throw Error(r.status);return r.json();}
+async function probe(){if(!connected||paused)return;try{const p=await getJSON('/api/depth?x='+point.x+'&y='+point.y);$('distance').textContent=p.distance_mm===null?'无效':(p.distance_mm/1000).toFixed(3);$('probeInfo').textContent='当前测距点：('+p.x+', '+p.y+') · '+(p.distance_mm===null?'此处没有有效深度':p.distance_mm.toFixed(0)+' mm');}catch{ $('distance').textContent='—';}}
+async function poll(){try{const s=await getJSON('/api/status');const was=connected;connected=s.connected;document.body.classList.toggle('offline',!connected);$('connection').classList.toggle('live',connected&&!paused);$('connectionText').textContent=connected?(paused?'预览已暂停':'实时连接'):'正在重连';$('fps').textContent=connected?Number(s.fps).toFixed(1):'—';$('age').textContent=s.frame_age_ms===null?'—':s.frame_age_ms;$('resolution').textContent=(s.width||640)+' × '+(s.height||480);if(s.camera) syncCamera(s.camera);if(s.name)$('deviceInfo').textContent=s.name+' · SN '+s.serial+' · FW '+s.firmware;if(!was&&connected&&!paused)streams();if(connected)await probe();else{$('distance').textContent='—';$('probeInfo').textContent=s.error||'等待相机恢复连接';}}catch{connected=false;document.body.classList.add('offline');$('connection').classList.remove('live');$('connectionText').textContent='服务未连接';$('fps').textContent='—';$('age').textContent='—';$('distance').textContent='—';$('probeInfo').textContent='检查板端服务和 SSH 连接';}finally{setTimeout(poll,600);}}
+let camReady=false, camTimer=null;
+function applyCam(params){
+  clearTimeout(camTimer);
+  camTimer=setTimeout(async()=>{
+    try{await getJSON('/api/camera?'+new URLSearchParams(params));}catch{}
+  },120);
+}
+function syncCamera(c){
+  if(!c||!c.supported){$('camHint').textContent='该相机不支持参数调节';return;}
+  const sup=c.supported, ranges=c.ranges||{};
+  const bind=(id,val,range,active)=>{
+    const el=$(id);
+    if(range&&range.max>range.min){el.min=range.min;el.max=range.max;el.step=range.step||1;}
+    if(document.activeElement!==el) el.value=val;
+    $(id+'Val').textContent=val;
+    el.disabled=!active;
+  };
+  $('autoExposure').checked=!!c.auto_exposure;
+  $('autoExposure').disabled=!sup.auto_exposure;
+  $('autoWb').checked=!!c.auto_wb;
+  $('autoWb').disabled=!sup.auto_wb;
+  bind('exposure',c.exposure,ranges.exposure,sup.exposure&&!c.auto_exposure);
+  bind('gain',c.gain,ranges.gain,sup.gain);
+  bind('wb',c.white_balance,ranges.white_balance,sup.white_balance&&!c.auto_wb);
+  const manual=sup.exposure&&!c.auto_exposure;
+  $('camHint').textContent=manual?'手动曝光 · 可压低过曝':'自动曝光';
+  camReady=true;
+}
+for(const [id,key] of [['exposure','exposure'],['gain','gain'],['wb','wb']]){
+  $(id).addEventListener('input',()=>{$(id+'Val').textContent=$(id).value;applyCam({[key]:$(id).value});});
+}
+$('autoExposure').addEventListener('change',e=>applyCam({auto_exposure:e.target.checked?'on':'off'}));
+$('autoWb').addEventListener('change',e=>applyCam({auto_wb:e.target.checked?'on':'off'}));
+streams();poll();
+</script></body></html>

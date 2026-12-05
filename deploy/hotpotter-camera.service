@@ -1,0 +1,17 @@
+[Unit]
+Description=HotPotter Gemini 305 camera viewer
+After=network.target orbbec-usb-buffer.service
+Wants=orbbec-usb-buffer.service
+
+[Service]
+Type=simple
+User=sunrise
+Group=sunrise
+WorkingDirectory=/home/sunrise/Workspace/HotPotter
+ExecStart=/usr/bin/python3 /home/sunrise/Workspace/HotPotter/server.py
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target
