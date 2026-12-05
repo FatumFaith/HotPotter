@@ -104,10 +104,12 @@
         <div>消息 / 错误</div><div class="mono" id="hp-msg">—</div>
       </div>
       <div class="row" style="margin-bottom:8px">
-        <span style="font-size:12px;color:var(--muted)">测试下单标签 ID</span>
-        <input type="number" id="hp-submit-tag" value="3" min="0" style="width:72px">
-        <button class="primary sm" id="btn-hp-submit">下发 HotpotOS 完整任务</button>
-        <button class="danger sm" id="btn-hp-abort">终止 HotpotOS 任务</button>
+        <span style="font-size:12px;color:var(--muted)">食材Tag</span>
+        <input type="number" id="hp-submit-tag" value="3" min="0" style="width:62px">
+        <span style="font-size:12px;color:var(--muted)">锅目标ID</span>
+        <select id="hp-submit-pot-target" style="width:128px"><option value="">用当前配置</option></select>
+        <button class="primary sm" id="btn-hp-submit">下发完整任务</button>
+        <button class="danger sm" id="btn-hp-abort">终止任务</button>
       </div>
       <div class="logs mono" id="hp-logs" style="height:120px">等待 HotpotOS 任务反馈...</div>
     </section>
@@ -140,7 +142,7 @@
 
       <div class="row">
         <button class="ok" id="btn-enable">使能 (CAN)</button>
-        <button id="btn-clear">清除错误</button>
+        <button id="btn-clear" title="目标超限/无解/奇异点时原地软清错，不断电不掉臂">清除错误 (不失能)</button>
         <button class="warn" id="btn-teach">进入示教 (TEACHING)</button>
         <button class="danger" id="btn-safe-stop">安全停机 (锁位)</button>
         <button class="sm" id="btn-disable" title="会松抱闸，请先手扶机械臂">手扶失能</button>
@@ -165,9 +167,22 @@
             <span class="hint">要识别并夹取的 AprilTag 编号</span>
           </div>
           <div class="field">
-            <label>夹起后放到（可选）</label>
+            <label>夹起后放到锅目标 ID（可选，优先）</label>
+            <select id="pk-place-pot"><option value="">不使用锅测绘目标</option></select>
+            <span class="hint">选定已测绘的锅目标 ID，自动识锅并放菜</span>
+          </div>
+          <div class="field">
+            <label>或放到静态位置（可选）</label>
             <select id="pk-place-pose"><option value="">仅夹起抬升（不放下）</option></select>
-            <span class="hint">选定命名位置则自动移去放下</span>
+            <span class="hint">未选锅目标时，可移去静态位置放下</span>
+          </div>
+          <div class="field">
+            <label>抓后抬升偏置 lift-z (米，后端可配)</label>
+            <div class="row" style="gap:6px">
+              <input type="number" id="pk-lift-z" value="0.04" min="0" max="0.25" step="0.005" style="flex:1">
+              <button class="sm" id="btn-save-lift" title="保存为后端默认抬升量">存默认</button>
+            </div>
+            <span class="hint">夹紧后垂直抬升高度（设 0 跳过抬升，防近距超限）</span>
           </div>
           <div class="field">
             <label>抓取高度偏置 grasp-z (米)</label>
@@ -234,6 +249,42 @@
       </div>
     </section>
 
+    <!-- 3. 锅目标测绘 -->
+    <section class="card">
+      <h2>3. 锅目标测绘（锅 Tag → 放置目标 Tag）</h2>
+      <div class="grid2" style="margin-bottom:8px">
+        <div class="field">
+          <label>放置目标 ID / 名称</label>
+          <input type="text" id="pt-id" placeholder="如：slot_1 / 清汤锅 / 麻辣锅">
+        </div>
+        <div class="field">
+          <label>锅基准 Tag ID / 目标 Tag ID</label>
+          <div class="row" style="gap:6px">
+            <input type="number" id="pt-pot-tag" value="2" min="0" style="width:48%" title="锅基准 Tag ID（默认 2）">
+            <input type="number" id="pt-tgt-tag" value="3" min="0" style="width:48%" title="放到锅里标定的临时目标 Tag ID">
+          </div>
+          <span class="hint">左：锅基准 Tag（默认 2），右：临时目标 Tag</span>
+        </div>
+        <div class="field">
+          <label>释放额外高度偏置 Z (米)</label>
+          <input type="number" id="pt-z-off" value="0.0" step="0.01">
+          <span class="hint">相对目标 Tag 表面额外抬高多少米松爪</span>
+        </div>
+        <div class="field">
+          <label>多帧平均采样数</label>
+          <input type="number" id="pt-samples" value="5" min="1" max="15">
+          <span class="hint">画面需同时看到两个 Tag，点击即自动测绘</span>
+        </div>
+      </div>
+      <button class="ok" id="btn-pt-survey" style="width:100%;margin-bottom:10px">同时识别两 Tag 并测绘保存该放置位置</button>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>目标 ID</th><th>Tag 变换 &amp; Δxyz (mm)</th><th style="width:155px">操作</th></tr></thead>
+          <tbody id="pot-target-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
     <!-- 4. HotpotOS DETECT 双视角配置 -->
     <section class="card">
       <h2>4. HotpotOS DETECT 双视角与联调配置</h2>
@@ -249,8 +300,13 @@
           <span class="hint mono" id="hp-food-deg">当前：—</span>
         </div>
         <div class="field">
-          <label>锅标签 ID (pot_tag_id)</label>
-          <input type="number" id="hp-pot-tag" value="5" min="0">
+          <label>锅目标位置 ID (同步到 tag_to_release)</label>
+          <select id="hp-pot-target"><option value="">保持当前 tag_to_release 不变</option></select>
+          <span class="hint mono" id="hp-rel-mm">当前释放偏置：—</span>
+        </div>
+        <div class="field">
+          <label>锅标签 ID (pot_tag_id，默认 2)</label>
+          <input type="number" id="hp-pot-tag" value="2" min="0">
         </div>
         <div class="field">
           <label>允许食材标签 (逗号分隔)</label>
@@ -258,19 +314,19 @@
         </div>
         <div class="field">
           <label>抬升安全净空 clearance (米)</label>
-          <input type="number" id="hp-clearance" value="0.12" step="0.01">
+          <input type="number" id="hp-clearance" value="0.05" step="0.01">
         </div>
         <div class="field">
           <label>规划速度比例 (0.05 ~ 0.5)</label>
           <input type="number" id="hp-spd" value="0.3" step="0.05" min="0.05" max="0.5">
         </div>
       </div>
-      <button class="ok" id="btn-hp-save-cfg" style="width:100%">保存双视角并同步到 HotpotOS (planner_real.yaml)</button>
+      <button class="ok" id="btn-hp-save-cfg" style="width:100%">保存配置并同步到 HotpotOS (planner_real.yaml)</button>
     </section>
 
-    <!-- 3. 静态位置管理 -->
+    <!-- 5. 静态位置管理 -->
     <section class="card">
-      <h2>3. 静态位置管理（持久化保存）</h2>
+      <h2>5. 静态位置管理（持久化保存）</h2>
       <div class="row" style="margin-bottom:10px">
         <input type="text" id="new-pose-name" placeholder="输入新位置名称（如：看锅位 / 放菜位）" style="flex:1">
         <button class="ok" id="btn-save-cur">保存当前位置</button>
@@ -356,12 +412,19 @@ $("btn-disable").onclick = async () => {
 };
 
 // Tasks
+$("btn-save-lift").onclick = async () => {
+  const r = await post("/api/config", { lift_z_m: Number($("pk-lift-z").value) });
+  toast(r.message, r.ok);
+  refresh();
+};
 $("btn-run-pick").onclick = async () => {
   const r = await post("/api/task/pick", {
     tag_id: Number($("pk-tag").value),
     grasp_z_m: Number($("pk-grasp-z").value),
     pre_z_m: Number($("pk-pre-z").value),
+    lift_z_m: Number($("pk-lift-z").value),
     place_z_m: Number($("pk-place-z").value),
+    place_pot_target_id: $("pk-place-pot").value,
     place_pose: $("pk-place-pose").value,
     roll_deg: Number($("pk-roll").value),
     pitch_deg: Number($("pk-pitch").value),
@@ -386,6 +449,23 @@ $("btn-run-goto").onclick = async () => {
   refresh();
 };
 
+// 锅目标测绘
+$("btn-pt-survey").onclick = async () => {
+  const id = $("pt-id").value.trim();
+  if (!id) return toast("请输入放置目标 ID / 名称", false);
+  toast("正在采集两 Tag 相对变换，请保持画面稳定...");
+  const r = await post("/api/pot_targets/survey", {
+    id,
+    pot_tag_id: Number($("pt-pot-tag").value),
+    target_tag_id: Number($("pt-tgt-tag").value),
+    z_offset_m: Number($("pt-z-off").value),
+    samples: Number($("pt-samples").value),
+  });
+  toast(r.message, r.ok);
+  if (r.ok) $("pt-id").value = "";
+  refresh();
+};
+
 // HotpotOS 联调操作
 $("btn-hp-save-cfg").onclick = async () => {
   const tagsRaw = $("hp-food-tags").value.trim();
@@ -393,6 +473,7 @@ $("btn-hp-save-cfg").onclick = async () => {
   const r = await post("/api/hotpotos/config", {
     pot_view_name: $("hp-pot-view").value,
     food_view_name: $("hp-food-view").value,
+    pot_target_id: $("hp-pot-target").value,
     pot_tag_id: Number($("hp-pot-tag").value),
     food_tag_ids: foodTags,
     clearance_m: Number($("hp-clearance").value),
@@ -402,7 +483,10 @@ $("btn-hp-save-cfg").onclick = async () => {
   refresh();
 };
 $("btn-hp-submit").onclick = async () => {
-  const r = await post("/api/hotpotos/submit", { food_tag_id: Number($("hp-submit-tag").value) });
+  const r = await post("/api/hotpotos/submit", {
+    food_tag_id: Number($("hp-submit-tag").value),
+    pot_target_id: $("hp-submit-pot-target").value,
+  });
   toast(r.message, r.ok);
 };
 $("btn-hp-abort").onclick = async () => {
@@ -493,7 +577,73 @@ function renderPoses(poses) {
   });
 }
 
+let lastPotTargetsJson = "";
+function renderPotTargets(targets) {
+  const sig = JSON.stringify(targets);
+  if (sig === lastPotTargetsJson) return;
+  lastPotTargetsJson = sig;
+
+  const curPk = $("pk-place-pot").value;
+  const curHp = $("hp-pot-target").value;
+  const curSub = $("hp-submit-pot-target").value;
+  const opts = targets.map((t) => `<option value="${t.id}">${t.id} (tag${t.pot_tag_id}→${t.target_tag_id})</option>`).join("");
+  $("pk-place-pot").innerHTML = `<option value="">不使用锅测绘目标</option>` + opts;
+  $("hp-pot-target").innerHTML = `<option value="">保持当前 tag_to_release 不变</option>` + opts;
+  $("hp-submit-pot-target").innerHTML = `<option value="">用当前配置</option>` + opts;
+  if (targets.some((t) => t.id === curPk)) $("pk-place-pot").value = curPk;
+  if (targets.some((t) => t.id === curHp)) $("hp-pot-target").value = curHp;
+  if (targets.some((t) => t.id === curSub)) $("hp-submit-pot-target").value = curSub;
+
+  const tbody = $("pot-target-tbody");
+  tbody.innerHTML = "";
+  if (!targets.length) {
+    tbody.innerHTML = `<tr><td colspan="3" style="color:var(--muted);text-align:center">暂无已测绘锅目标（将目标 Tag 放锅内，画面同时看到两 Tag 后点击测绘）</td></tr>`;
+    return;
+  }
+  targets.forEach((t) => {
+    const tr = document.createElement("tr");
+    const zNote = t.z_offset_m ? ` (+z=${(t.z_offset_m * 1000).toFixed(0)}mm)` : "";
+    tr.innerHTML = `<td class="mono"><b>${t.id}</b></td><td class="mono">tag${t.pot_tag_id}→${t.target_tag_id} | [${t.position_mm.join(", ")}]${zNote}</td>`;
+    const td = document.createElement("td");
+    td.className = "row";
+    td.style.gap = "4px";
+
+    const bSync = document.createElement("button");
+    bSync.className = "sm ok"; bSync.textContent = "设为目标";
+    bSync.title = "同步到 HotpotOS planner_real.yaml";
+    bSync.onclick = async () => {
+      const r = await post("/api/pot_targets/apply", { id: t.id });
+      toast(r.message, r.ok);
+      refresh();
+    };
+
+    const bRen = document.createElement("button");
+    bRen.className = "sm"; bRen.textContent = "改名";
+    bRen.onclick = async () => {
+      const nn = prompt(`将锅目标「${t.id}」改名为：`, t.id);
+      if (!nn || nn.trim() === t.id) return;
+      const r = await post("/api/pot_targets/update", { id: t.id, new_id: nn.trim() });
+      toast(r.message, r.ok);
+      refresh();
+    };
+
+    const bDel = document.createElement("button");
+    bDel.className = "sm danger"; bDel.textContent = "删";
+    bDel.onclick = async () => {
+      if (!confirm(`确认删除锅目标「${t.id}」？`)) return;
+      const r = await post("/api/pot_targets/delete", { id: t.id });
+      toast(r.message, r.ok);
+      refresh();
+    };
+
+    td.append(bSync, bRen, bDel);
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+  });
+}
+
 let speedInit = false;
+let cfgInit = false;
 async function refresh() {
   let s;
   try {
@@ -541,7 +691,14 @@ async function refresh() {
     $("task-logs").scrollTop = $("task-logs").scrollHeight;
   }
 
+  if (!cfgInit && s.config) {
+    if (s.config.lift_z_m !== undefined) $("pk-lift-z").value = s.config.lift_z_m;
+    if (s.config.pot_tag_id !== undefined) $("pt-pot-tag").value = s.config.pot_tag_id;
+    cfgInit = true;
+  }
+
   renderPoses(s.poses || []);
+  renderPotTargets(s.pot_targets || []);
 
   // HotpotOS 联调状态刷新
   if (s.hotpotos) {
@@ -552,10 +709,12 @@ async function refresh() {
     if (cfg.exists) {
       $("hp-pot-deg").textContent = `当前：${(cfg.pot_view_joints_deg || []).join(", ")}°`;
       $("hp-food-deg").textContent = `当前：${(cfg.food_view_joints_deg || []).join(", ")}°`;
+      const activePt = cfg.active_pot_target_id ? ` [${cfg.active_pot_target_id}]` : "";
+      $("hp-rel-mm").textContent = `当前释放偏置${activePt}：[${(cfg.tag_to_release_mm || []).join(", ")}] mm`;
       if (!window._hpCfgInit) {
-        $("hp-pot-tag").value = cfg.pot_tag_id ?? 5;
+        $("hp-pot-tag").value = cfg.pot_tag_id ?? 2;
         $("hp-food-tags").value = (cfg.food_tag_ids || []).join(", ");
-        $("hp-clearance").value = cfg.clearance_m ?? 0.12;
+        $("hp-clearance").value = cfg.clearance_m ?? 0.05;
         $("hp-spd").value = cfg.speed_ratio ?? 0.3;
         window._hpCfgInit = true;
       }

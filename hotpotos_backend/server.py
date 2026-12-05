@@ -247,6 +247,152 @@ class PoseStore:
 
 
 # ----------------------------------------------------------------------
+# 后端运行配置 & 锅目标测绘存储
+# ----------------------------------------------------------------------
+class BackendConfigStore:
+    DEFAULTS = {
+        "lift_z_m": 0.04,
+        "pot_tag_id": 2,
+        "active_pot_target_id": "",
+    }
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._lock = threading.Lock()
+        self.data = dict(self.DEFAULTS)
+        self._load()
+
+    def _load(self) -> None:
+        if self.path.is_file():
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    self.data.update(raw)
+            except Exception:
+                pass
+        else:
+            self._save_unlocked()
+
+    def _save_unlocked(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def get_all(self) -> dict:
+        with self._lock:
+            return dict(self.data)
+
+    def update(self, patch: dict) -> dict:
+        with self._lock:
+            if "lift_z_m" in patch and patch["lift_z_m"] != "":
+                val = float(patch["lift_z_m"])
+                if not (0.0 <= val <= 0.25):
+                    raise ValueError("lift_z_m 需在 0.0 ~ 0.25 米之间")
+                self.data["lift_z_m"] = round(val, 4)
+            if "pot_tag_id" in patch and patch["pot_tag_id"] != "":
+                val = int(patch["pot_tag_id"])
+                if val < 0:
+                    raise ValueError("pot_tag_id 需为非负整数")
+                self.data["pot_tag_id"] = val
+            if "active_pot_target_id" in patch:
+                self.data["active_pot_target_id"] = str(patch["active_pot_target_id"] or "").strip()
+            self._save_unlocked()
+            return dict(self.data)
+
+
+class PotTargetStore:
+    """持久化保存「锅 tag -> 放置目标 tag」的相对刚体变换 T_pot_target。"""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._lock = threading.Lock()
+        self.targets: dict[str, dict] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if self.path.is_file():
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    self.targets = raw
+            except Exception:
+                self.targets = {}
+
+    def _save_unlocked(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(self.targets, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def list_all(self) -> list[dict]:
+        with self._lock:
+            return [{"id": k, **v} for k, v in self.targets.items()]
+
+    def get(self, target_id: str) -> dict | None:
+        with self._lock:
+            item = self.targets.get(str(target_id).strip())
+            return {"id": str(target_id).strip(), **item} if item else None
+
+    def save(
+        self,
+        target_id: str,
+        *,
+        pot_tag_id: int,
+        target_tag_id: int,
+        position_m: list[float],
+        orientation_xyzw: list[float],
+        z_offset_m: float = 0.0,
+        samples: int = 1,
+        note: str = "",
+    ) -> dict:
+        tid = str(target_id).strip()
+        if not tid:
+            raise ValueError("放置目标 ID 不能为空")
+        entry = {
+            "pot_tag_id": int(pot_tag_id),
+            "target_tag_id": int(target_tag_id),
+            "position_m": [round(float(v), 5) for v in position_m[:3]],
+            "position_mm": [round(float(v) * 1000.0, 1) for v in position_m[:3]],
+            "orientation_xyzw": [round(float(v), 6) for v in orientation_xyzw[:4]],
+            "z_offset_m": round(float(z_offset_m), 4),
+            "samples": int(samples),
+            "note": str(note),
+            "updated": datetime.now().isoformat(timespec="seconds"),
+        }
+        with self._lock:
+            self.targets[tid] = entry
+            self._save_unlocked()
+        return {"id": tid, **entry}
+
+    def rename_or_edit(self, target_id: str, *, new_id: str | None = None, z_offset_m=None, note: str | None = None) -> str:
+        tid = str(target_id).strip()
+        with self._lock:
+            if tid not in self.targets:
+                raise KeyError(f"未找到锅放置目标：{tid}")
+            item = dict(self.targets[tid])
+            dst = (new_id or tid).strip()
+            if not dst:
+                raise ValueError("新 ID 不能为空")
+            if dst != tid and dst in self.targets:
+                raise ValueError(f"目标 ID 已存在：{dst}")
+            if z_offset_m is not None and z_offset_m != "":
+                item["z_offset_m"] = round(float(z_offset_m), 4)
+            if note is not None:
+                item["note"] = str(note)
+            item["updated"] = datetime.now().isoformat(timespec="seconds")
+            if dst != tid:
+                del self.targets[tid]
+            self.targets[dst] = item
+            self._save_unlocked()
+            return dst
+
+    def delete(self, target_id: str) -> None:
+        tid = str(target_id).strip()
+        with self._lock:
+            if tid not in self.targets:
+                raise KeyError(f"未找到锅放置目标：{tid}")
+            del self.targets[tid]
+            self._save_unlocked()
+
+
+# ----------------------------------------------------------------------
 # hotpotOS-backend 主节点
 # ----------------------------------------------------------------------
 class HotpotOSBackend(Node):
@@ -257,6 +403,8 @@ class HotpotOSBackend(Node):
         handeye_yaml: Path,
         poses_json: Path,
         hotpotos_yaml: Path,
+        pot_targets_json: Path | None = None,
+        backend_cfg_json: Path | None = None,
         http_host: str = "0.0.0.0",
         http_port: int = 8770,
         stream_fps: float = 15.0,
@@ -270,6 +418,8 @@ class HotpotOSBackend(Node):
         self.handeye_path = handeye_yaml
         self.hotpotos_yaml = hotpotos_yaml
         self.pose_store = PoseStore(poses_json)
+        self.pot_target_store = PotTargetStore(pot_targets_json or (poses_json.parent / "pot_targets.json"))
+        self.cfg_store = BackendConfigStore(backend_cfg_json or (poses_json.parent / "backend_config.json"))
         self._stream_period = 1.0 / max(stream_fps, 1.0)
         self._stream_scale = min(max(stream_scale, 0.3), 1.0)
         self._last_encode_t = 0.0
@@ -574,26 +724,63 @@ class HotpotOSBackend(Node):
                 self.piper.MotionCtrl_2(0x01, 0x01, spd, 0x00)
         return True, f"速度已设为 {spd}%（安全上限 50%）"
 
+    def _soft_clear_ik_error(self) -> bool:
+        """不失能软清错：针对 0x02(无解)/0x03(奇异)/0x04(目标超限)，原地重发当前关节角清状态。"""
+        with self._lock:
+            cur = list(self._last_joints_deg1000) if self._last_joints_deg1000 else None
+            cm = self._ctrl_mode
+        if cur is None:
+            return False
+        with self._can_lock:
+            # 清除当前规划轨迹（Byte0=0x00 不急停、不失能；Byte1=0x03 清除当前轨迹）
+            self.piper.MotionCtrl_1(0x00, 0x03, 0x00)
+        time.sleep(0.05)
+        if cm == 0x02:
+            # 拖动示教模式下：先平稳切到 CAN 模式并原地锁位（保持使能，不发 MotionCtrl_1(0x02)）
+            with self._can_lock:
+                self.piper.MotionCtrl_2(0x00, 0x01, self.speed_pct, 0x00)
+            time.sleep(0.15)
+            with self._can_lock:
+                self.piper.EnablePiper()
+                self.piper.MotionCtrl_2(0x01, 0x01, self.speed_pct, 0x00)
+                self.piper.JointCtrl(*cur)
+        else:
+            with self._can_lock:
+                self.piper.MotionCtrl_2(0x01, 0x01, self.speed_pct, 0x00)
+                self.piper.JointCtrl(*cur)
+        time.sleep(0.25)
+        with self._lock:
+            return self._arm_status == 0x00
+
     def clear_error(self) -> tuple[bool, str]:
-        """安全清错：仅在确实处于急停/异常时发恢复，不误触发示教掉电。"""
+        """智能清错：规划/逆解限位(0x02/0x03/0x04)走不失能软清错；仅急停/硬件故障才发硬恢复。"""
         self._ensure_can()
         self._cancel_event.set()
         with self._lock:
             ast = self._arm_status
             cm = self._ctrl_mode
-        if ast == 0x01:
-            with self._can_lock:
-                self.piper.MotionCtrl_1(0x02, 0, 0)
-            time.sleep(0.4)
-        elif ast != 0x00:
-            with self._can_lock:
-                self.piper.MotionCtrl_1(0x02, 0, 0)
-            time.sleep(0.4)
+
+        if ast == 0x00:
+            return True, "机械臂状态正常，无需清错"
+
+        # 软状态码：无解 / 奇异点 / 目标超限 —— 电机仍在使能，绝不发 MotionCtrl_1(0x02) 掉臂
+        if ast in (0x02, 0x03, 0x04):
+            ok = self._soft_clear_ik_error()
+            if ok:
+                return True, f"已原地软清除「{ARM_STATUS_NAMES.get(ast, hex(ast))}」（全程保持使能、未掉臂）"
+            with self._lock:
+                now_ast = self._arm_status
+            return False, f"软清错未完全恢复（当前：{ARM_STATUS_NAMES.get(now_ast, hex(now_ast))}），请检查是否处于物理限位边缘"
+
+        # 真正的急停 (0x01) 或硬件/通信/碰撞故障 (>= 0x05) 才走硬恢复
+        with self._can_lock:
+            self.piper.MotionCtrl_1(0x02, 0, 0)
+        time.sleep(0.4)
         if cm == 0x02:
             with self._can_lock:
                 self.piper.MotionCtrl_2(0x00, 0x01, self.speed_pct, 0x00)
             time.sleep(0.3)
-        return True, "已发送清错与恢复指令"
+        return True, f"已对「{ARM_STATUS_NAMES.get(ast, hex(ast))}」执行硬恢复（如已失能请重新点击使能）"
 
     def arm_enable(self, speed_pct: int | None = None) -> tuple[bool, str]:
         self._ensure_can()
@@ -675,7 +862,9 @@ class HotpotOSBackend(Node):
                 cur = list(self._joints_deg)
                 ast = self._arm_status
             if ast != 0x00:
-                raise RuntimeError(f"机械臂状态异常：{ARM_STATUS_NAMES.get(ast, hex(ast))}")
+                if ast in (0x02, 0x03, 0x04):
+                    self._soft_clear_ik_error()
+                raise RuntimeError(f"机械臂状态异常：{ARM_STATUS_NAMES.get(ast, hex(ast))}（已自动原地软清错、保持使能）")
             if len(cur) == 6:
                 err = max(abs(cur[i] - target_deg[i]) for i in range(6))
                 if err <= 1.5:
@@ -722,7 +911,9 @@ class HotpotOSBackend(Node):
                 cur_T = self._flange_T
                 ast = self._arm_status
             if ast != 0x00:
-                raise RuntimeError(f"机械臂状态异常：{ARM_STATUS_NAMES.get(ast, hex(ast))}")
+                if ast in (0x02, 0x03, 0x04):
+                    self._soft_clear_ik_error()
+                raise RuntimeError(f"机械臂状态异常：{ARM_STATUS_NAMES.get(ast, hex(ast))}（已自动原地软清错、保持使能）")
             if cur_T is not None:
                 dist_mm = float(np.linalg.norm(cur_T[:3, 3] - T_base_flange[:3, 3]) * 1000.0)
                 r_err = rot_err_deg(cur_T[:3, :3], T_base_flange[:3, :3])
@@ -744,7 +935,7 @@ class HotpotOSBackend(Node):
             self.piper.GripperCtrl(int(round(w_mm * 1000.0)), eff, 0x01, 0x00)
         time.sleep(0.6)
 
-    def _detect_tag_base(self, tag_id: int, timeout_s: float = 8.0) -> tuple[float, float, float]:
+    def _detect_tag_base_T(self, tag_id: int, timeout_s: float = 8.0) -> np.ndarray:
         if not self.det_cli.wait_for_service(timeout_sec=2.0):
             raise RuntimeError("/detector/detect 服务未就绪（detector_node 未运行？）")
         now = self.get_clock().now().nanoseconds * 1e-9
@@ -772,7 +963,104 @@ class HotpotOSBackend(Node):
         T_base = self._cam_to_base_T(T_cam, stamp)
         if T_base is None:
             raise RuntimeError("手眼变换失败：未加载 handeye.yaml 或无机械臂位姿")
+        return T_base
+
+    def _detect_tag_base(self, tag_id: int, timeout_s: float = 8.0) -> tuple[float, float, float]:
+        T_base = self._detect_tag_base_T(tag_id, timeout_s=timeout_s)
         return float(T_base[0, 3]), float(T_base[1, 3]), float(T_base[2, 3])
+
+    def survey_pot_target(
+        self,
+        *,
+        target_id: str,
+        pot_tag_id: int = 2,
+        target_tag_id: int = 3,
+        z_offset_m: float = 0.0,
+        samples: int = 5,
+        note: str = "",
+    ) -> tuple[bool, str, dict | None]:
+        """相机同时看锅 tag 与目标 tag，计算 T_pot_target = inv(T_cam_pot) @ T_cam_target 并保存。"""
+        tid = str(target_id).strip()
+        if not tid:
+            return False, "请填写该放置位置的 ID / 名称（如：清汤锅 / slot_1）", None
+        if int(pot_tag_id) == int(target_tag_id):
+            return False, "锅 tag ID 与目标 tag ID 不能相同", None
+
+        n_need = max(1, min(15, int(samples)))
+        ts_list: list[np.ndarray] = []
+        qs_list: list[np.ndarray] = []
+        deadline = time.monotonic() + 8.0
+        last_stamp = -1.0
+
+        while len(ts_list) < n_need and time.monotonic() < deadline:
+            with self._lock:
+                det = self._last_det
+            if det and det["stamp"] > last_stamp:
+                last_stamp = det["stamp"]
+                by_id = {int(it["id"]): it["T_cam"] for it in det["items"]}
+                if int(pot_tag_id) in by_id and int(target_tag_id) in by_id:
+                    T_cam_pot = by_id[int(pot_tag_id)]
+                    T_cam_tgt = by_id[int(target_tag_id)]
+                    T_pot_tgt = np.linalg.inv(T_cam_pot) @ T_cam_tgt
+                    t_vec = T_pot_tgt[:3, 3].copy()
+                    r, pi, y = rot_to_rpy_rad(T_pot_tgt[:3, :3])
+                    q_vec = np.array(rpy_to_quat(r, pi, y), dtype=float)
+                    if qs_list and float(np.dot(q_vec, qs_list[0])) < 0.0:
+                        q_vec = -q_vec
+                    ts_list.append(t_vec)
+                    qs_list.append(q_vec)
+            time.sleep(0.08)
+
+        if not ts_list:
+            return (
+                False,
+                f"未同时检测到锅 tag {pot_tag_id} 与目标 tag {target_tag_id}，请确认两个标签均清晰在画面中",
+                None,
+            )
+
+        mean_t = np.mean(np.stack(ts_list, axis=0), axis=0)
+        mean_q = np.mean(np.stack(qs_list, axis=0), axis=0)
+        q_norm = float(np.linalg.norm(mean_q))
+        if q_norm < 1e-9:
+            mean_q = np.array([0.0, 0.0, 0.0, 1.0])
+        else:
+            mean_q = mean_q / q_norm
+
+        entry = self.pot_target_store.save(
+            tid,
+            pot_tag_id=int(pot_tag_id),
+            target_tag_id=int(target_tag_id),
+            position_m=[float(v) for v in mean_t],
+            orientation_xyzw=[float(v) for v in mean_q],
+            z_offset_m=float(z_offset_m),
+            samples=len(ts_list),
+            note=note,
+        )
+        self.cfg_store.update({"pot_tag_id": int(pot_tag_id), "active_pot_target_id": tid})
+        msg = (
+            f"已测绘并保存锅目标「{tid}」（采集 {len(ts_list)} 帧 | "
+            f"tag {pot_tag_id}→{target_tag_id} | Δxyz={entry['position_mm']} mm）"
+        )
+        self._log_task(msg)
+        return True, msg, entry
+
+    def apply_pot_target_to_hotpotos(self, target_id: str) -> tuple[bool, str]:
+        item = self.pot_target_store.get(target_id)
+        if item is None:
+            return False, f"未找到已测绘的锅目标 ID：{target_id}"
+        if not self.hotpotos_yaml.is_file():
+            return False, f"未找到 HotpotOS 配置文件：{self.hotpotos_yaml}"
+        raw = yaml.safe_load(self.hotpotos_yaml.read_text(encoding="utf-8")) or {}
+        pos = list(item["position_m"])
+        pos[2] = round(float(pos[2]) + float(item.get("z_offset_m", 0.0)), 5)
+        raw["pot_tag_id"] = int(item["pot_tag_id"])
+        raw["tag_to_release"] = {
+            "position_m": [round(float(v), 5) for v in pos],
+            "orientation_xyzw": [round(float(v), 6) for v in item["orientation_xyzw"]],
+        }
+        self.hotpotos_yaml.write_text(yaml.safe_dump(raw, sort_keys=False, allow_unicode=True), encoding="utf-8")
+        self.cfg_store.update({"pot_tag_id": int(item["pot_tag_id"]), "active_pot_target_id": item["id"]})
+        return True, f"已将锅目标「{item['id']}」（pot_tag={item['pot_tag_id']}，Δxyz={[round(v*1000,1) for v in pos]}mm）同步到 HotpotOS planner_real.yaml"
 
     # ------------------------------------------------------------------
     # 任务调度（单任务互斥）
@@ -829,11 +1117,15 @@ class HotpotOSBackend(Node):
         return self._start_task(f"回到位置「{pose_name}」", run)
 
     def start_pick_task(self, params: dict) -> tuple[bool, str]:
+        cfg = self.cfg_store.get_all()
         tag_id = int(params.get("tag_id", 3))
         grasp_z = float(params.get("grasp_z_m", 0.03))
         pre_z = float(params.get("pre_z_m", 0.02))
+        lift_z_raw = params.get("lift_z_m", "")
+        lift_z = float(cfg["lift_z_m"]) if lift_z_raw in ("", None) else float(lift_z_raw)
         place_z = float(params.get("place_z_m", 0.02))
         place_pose = str(params.get("place_pose", "")).strip()
+        place_pot_target_id = str(params.get("place_pot_target_id", "")).strip()
         rpy = [
             float(params.get("roll_deg", 180.0)),
             float(params.get("pitch_deg", 0.0)),
@@ -850,7 +1142,7 @@ class HotpotOSBackend(Node):
             pre_h = max(grasp_h + pre_z, grasp_h + 0.01)
             self._log_task(
                 f"tag {tag_id} 基座坐标=({x*1000:.1f}, {y*1000:.1f}, {z*1000:.1f})mm | "
-                f"预抓取Z={pre_h*1000:.1f}mm 抓取Z={grasp_h*1000:.1f}mm 姿态RPY={rpy}°"
+                f"预抓取Z={pre_h*1000:.1f}mm 抓取Z={grasp_h*1000:.1f}mm 抬升偏置={lift_z*1000:.0f}mm 姿态RPY={rpy}°"
             )
 
             self._log_task(f"2/5 张开夹爪到 {open_mm:.0f} mm...", "张开夹爪")
@@ -863,11 +1155,45 @@ class HotpotOSBackend(Node):
             self._move_tcp_direct((x, y, grasp_h), tuple(rpy), max(10, spd))
             self._set_gripper_direct(close_mm)
 
-            lift_h = max(pre_h, grasp_h + 0.08)
-            self._log_task(f"5/5 垂直抬升到安全高度（Z={lift_h*1000:.1f}mm）...", "抬升")
-            self._move_tcp_direct((x, y, lift_h), tuple(rpy), spd)
+            if lift_z > 1e-4:
+                lift_h = grasp_h + lift_z
+                self._log_task(f"5/5 抬升到安全高度（Z={lift_h*1000:.1f}mm，抬升量 {lift_z*1000:.0f}mm）...", "抬升")
+                self._move_tcp_direct((x, y, lift_h), tuple(rpy), spd)
+            else:
+                self._log_task("5/5 抬升偏置为 0，跳过额外抬升", "抬升")
 
-            if place_pose:
+            if place_pot_target_id:
+                pt = self.pot_target_store.get(place_pot_target_id)
+                if pt is None:
+                    raise RuntimeError(f"未找到已测绘的锅目标 ID：「{place_pot_target_id}」")
+                pot_tag = int(pt["pot_tag_id"])
+                hp_cfg = self.read_hotpotos_config()
+                if hp_cfg.get("exists") and hp_cfg.get("pot_view_joints_deg"):
+                    # 如配置了看锅位且非全零，先到看锅位再识别锅 tag
+                    pv = hp_cfg["pot_view_joints_deg"]
+                    if any(abs(v) > 0.1 for v in pv):
+                        self._log_task(f"移动到看锅视角以检测锅 tag {pot_tag}...", "看锅检测")
+                        self._move_joints_direct(pv, spd)
+                        time.sleep(0.4)
+                self._log_task(f"检测锅基准 tag {pot_tag} 并换算目标「{place_pot_target_id}」...", "锅目标换算")
+                T_base_pot = self._detect_tag_base_T(pot_tag)
+                T_pot_tgt = make_T(pt["position_m"], pt["orientation_xyzw"])
+                T_base_tgt = T_base_pot @ T_pot_tgt
+                tx, ty, tz = [float(v) for v in T_base_tgt[:3, 3]]
+                drop_z = max(tz + float(pt.get("z_offset_m", 0.0)) + place_z, self.min_z_m)
+                above_z = drop_z + max(lift_z, 0.02)
+                self._log_task(
+                    f"锅目标「{place_pot_target_id}」基座坐标=({tx*1000:.1f}, {ty*1000:.1f}, {drop_z*1000:.1f})mm，上方={above_z*1000:.1f}mm",
+                    "移至锅上方",
+                )
+                self._move_tcp_direct((tx, ty, above_z), tuple(rpy), spd)
+                self._log_task(f"下探到锅放置点（Z={drop_z*1000:.1f}mm）并松爪...", "锅内放下")
+                self._move_tcp_direct((tx, ty, drop_z), tuple(rpy), max(10, spd))
+                self._set_gripper_direct(open_mm)
+                if lift_z > 1e-4:
+                    self._move_tcp_direct((tx, ty, above_z), tuple(rpy), spd)
+                self._log_task(f"已在锅目标「{place_pot_target_id}」完成放下")
+            elif place_pose:
                 item = self.pose_store.get(place_pose)
                 if item is None:
                     raise RuntimeError(f"放置位置「{place_pose}」不存在")
@@ -883,7 +1209,8 @@ class HotpotOSBackend(Node):
                 self._set_gripper_direct(open_mm)
                 self._log_task(f"已在「{place_pose}」松爪放下")
 
-        return self._start_task(f"夹持一次 (tag {tag_id})", run)
+        title = f"夹持一次 (tag {tag_id}" + (f" → 锅目标 {place_pot_target_id})" if place_pot_target_id else ")")
+        return self._start_task(title, run)
 
     # ------------------------------------------------------------------
     # HotpotOS 联调配置与任务监视
@@ -924,15 +1251,19 @@ class HotpotOSBackend(Node):
         raw = yaml.safe_load(self.hotpotos_yaml.read_text(encoding="utf-8")) or {}
         pot_rad = [float(v) for v in raw.get("pot_view_joints_rad", [0.0] * 6)]
         food_rad = [float(v) for v in raw.get("food_view_joints_rad", [0.0] * 6)]
+        rel = raw.get("tag_to_release") or {}
+        rel_pos = [round(float(v) * 1000.0, 1) for v in rel.get("position_m", [0.0, 0.0, 0.15])[:3]]
         return {
             "exists": True,
             "path": str(self.hotpotos_yaml),
-            "pot_tag_id": int(raw.get("pot_tag_id", 5)),
+            "pot_tag_id": int(raw.get("pot_tag_id", 2)),
             "food_tag_ids": [int(v) for v in raw.get("food_tag_ids", [])],
             "pot_view_joints_deg": [round(math.degrees(v), 2) for v in pot_rad],
             "food_view_joints_deg": [round(math.degrees(v), 2) for v in food_rad],
             "pot_view_name": self._hotpotos_view_names["pot_view_name"],
             "food_view_name": self._hotpotos_view_names["food_view_name"],
+            "active_pot_target_id": self.cfg_store.get_all().get("active_pot_target_id", ""),
+            "tag_to_release_mm": rel_pos,
             "clearance_m": float(raw.get("clearance_m", 0.12)),
             "speed_ratio": float(raw.get("speed_ratio", 0.3)),
         }
@@ -967,17 +1298,39 @@ class HotpotOSBackend(Node):
             raw["food_view_joints_rad"] = [round(math.radians(v), 5) for v in item["joints_deg"]]
             self._hotpotos_view_names["food_view_name"] = food_name
 
-        self.hotpotos_yaml.write_text(yaml.safe_dump(raw, sort_keys=False, allow_unicode=True), encoding="utf-8")
-        return True, "已写入 HotpotOS planner_real.yaml（如 real_task_manager 已运行，重启即可加载新视角）"
+        pot_target_id = str(body.get("pot_target_id", "")).strip()
+        if pot_target_id:
+            pt = self.pot_target_store.get(pot_target_id)
+            if pt is None:
+                return False, f"锅目标位置 ID「{pot_target_id}」不存在"
+            pos = list(pt["position_m"])
+            pos[2] = round(float(pos[2]) + float(pt.get("z_offset_m", 0.0)), 5)
+            raw["pot_tag_id"] = int(pt["pot_tag_id"])
+            raw["tag_to_release"] = {
+                "position_m": [round(float(v), 5) for v in pos],
+                "orientation_xyzw": [round(float(v), 6) for v in pt["orientation_xyzw"]],
+            }
+            self.cfg_store.update({"pot_tag_id": int(pt["pot_tag_id"]), "active_pot_target_id": pt["id"]})
 
-    def submit_hotpotos_task(self, food_tag_id: int) -> tuple[bool, str]:
+        self.hotpotos_yaml.write_text(yaml.safe_dump(raw, sort_keys=False, allow_unicode=True), encoding="utf-8")
+        return True, "已写入 HotpotOS planner_real.yaml（如 real_task_manager 已运行，重启即可加载新视角与锅目标）"
+
+    def submit_hotpotos_task(self, food_tag_id: int, pot_target_id: str = "") -> tuple[bool, str]:
+        pt_id = str(pot_target_id or "").strip()
+        if pt_id:
+            ok, msg = self.apply_pot_target_to_hotpotos(pt_id)
+            if not ok:
+                return False, msg
         if self.hotpotos_submit_pub.get_subscription_count() <= 0:
             return False, "HotpotOS Task Manager 未在线（请先启动 python3 -m hotpotos.real_task_manager）"
         tid = str(uuid.uuid4())
-        payload = {"task_id": tid, "food_tag_id": int(food_tag_id)}
+        payload: dict = {"task_id": tid, "food_tag_id": int(food_tag_id)}
+        if pt_id:
+            payload["pot_target_id"] = pt_id
         self.hotpotos_submit_pub.publish(String(data=json.dumps(payload)))
-        self._log_task(f"已向 HotpotOS 下发任务 #{tid[:8]}（food_tag_id={food_tag_id}）")
-        return True, f"已向 HotpotOS 下发任务 #{tid[:8]}（tag {food_tag_id}）"
+        extra = f", pot_target={pt_id}" if pt_id else ""
+        self._log_task(f"已向 HotpotOS 下发任务 #{tid[:8]}（food_tag_id={food_tag_id}{extra}）")
+        return True, f"已向 HotpotOS 下发任务 #{tid[:8]}（tag {food_tag_id}{extra}）"
 
     # ------------------------------------------------------------------
     # 标准 /control/* ROS 2 Services & Actions（直连 HotpotOS）
@@ -1138,7 +1491,9 @@ class HotpotOSBackend(Node):
                 if not det
                 else [{"id": i["id"], "cam_mm": i["cam_mm"], "base_mm": i["base_mm"]} for i in det["items"]],
                 "task": dict(self._task_state),
+                "config": self.cfg_store.get_all(),
                 "poses": self.pose_store.list_all(),
+                "pot_targets": self.pot_target_store.list_all(),
                 "hotpotos": {
                     "task_manager_online": self.hotpotos_submit_pub.get_subscription_count() > 0,
                     "config": self.read_hotpotos_config(),
@@ -1254,10 +1609,39 @@ class Handler(BaseHTTPRequestHandler):
                 name = str(body.get("name", ""))
                 self.node.pose_store.delete(name)
                 ok, msg = True, f"已删除位置「{name}」"
+            elif path == "/api/config":
+                self.node.cfg_store.update(body)
+                ok, msg = True, f"后端配置已保存（抬升偏置 {self.node.cfg_store.get_all()['lift_z_m']}m）"
+            elif path == "/api/pot_targets/survey":
+                ok, msg, _entry = self.node.survey_pot_target(
+                    target_id=str(body.get("id", "")),
+                    pot_tag_id=int(body.get("pot_tag_id", 2)),
+                    target_tag_id=int(body.get("target_tag_id", 3)),
+                    z_offset_m=float(body.get("z_offset_m", 0.0)),
+                    samples=int(body.get("samples", 5)),
+                    note=str(body.get("note", "")),
+                )
+            elif path == "/api/pot_targets/update":
+                new_id = self.node.pot_target_store.rename_or_edit(
+                    str(body.get("id", "")),
+                    new_id=body.get("new_id"),
+                    z_offset_m=body.get("z_offset_m"),
+                    note=body.get("note"),
+                )
+                ok, msg = True, f"已更新锅目标「{new_id}」"
+            elif path == "/api/pot_targets/delete":
+                tid = str(body.get("id", ""))
+                self.node.pot_target_store.delete(tid)
+                ok, msg = True, f"已删除锅目标「{tid}」"
+            elif path == "/api/pot_targets/apply":
+                ok, msg = self.node.apply_pot_target_to_hotpotos(str(body.get("id", "")))
             elif path == "/api/hotpotos/config":
                 ok, msg = self.node.save_hotpotos_config(body)
             elif path == "/api/hotpotos/submit":
-                ok, msg = self.node.submit_hotpotos_task(int(body.get("food_tag_id", 3)))
+                ok, msg = self.node.submit_hotpotos_task(
+                    int(body.get("food_tag_id", 3)),
+                    pot_target_id=str(body.get("pot_target_id", "")),
+                )
             elif path == "/api/hotpotos/abort":
                 ok, msg = self.node.safe_stop()
             else:
