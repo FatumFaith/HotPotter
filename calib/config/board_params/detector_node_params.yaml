@@ -1,0 +1,28 @@
+/detector_node:
+  ros__parameters:
+    camera_info_topic: /camera/color/camera_info
+    confirm_frames: 3
+    corner_refine: true
+    depth_topic: /camera/depth/image_raw
+    detect_every_n: 1
+    ids_blacklist:
+    - -1
+    ids_whitelist:
+    - -1
+    image_topic: /camera/color/image_raw
+    max_depth_diff_m: 0.08
+    max_frame_jump_m: 0.02
+    max_hamming: 0
+    max_reproj_err_px: 2.0
+    min_decision_margin: 20.0
+    mode: on_demand
+    publish_result: true
+    publish_tf: true
+    reject_depth_mismatch: false
+    tag_family: tag25h9
+    tag_size_m: 0.0234
+    tags_config: /home/sunrise/Workspace/HotPotter/ros2_ws/install/hotpotter_detector/share/hotpotter_detector/config/tags.yaml
+    tf_prefix: tag_
+    use_depth_check: true
+    use_sim_time: false
+

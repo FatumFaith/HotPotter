@@ -1,0 +1,30 @@
+/control_node:
+  ros__parameters:
+    arrive_tol_deg: 1.5
+    arrive_tol_mm: 3.0
+    base_frame: base_link
+    default_settle_s: 0.8
+    default_speed_ratio: 0.3
+    gripper_default_effort: 0.6
+    gripper_max_width_m: 0.08
+    gripper_wait_s: 0.8
+    handeye_yaml: /home/sunrise/Workspace/HotPotter/calib/config/handeye.yaml
+    home_joints_rad:
+    - 0.0
+    - 0.0
+    - 0.0
+    - 0.0
+    - 0.0
+    - 0.0
+    joint_buffer_s: 35.0
+    joint_tol_deg: 1.5
+    max_radius_m: 0.62
+    max_speed_ratio: 0.5
+    max_stamp_gap_s: 0.5
+    min_z_m: 0.02
+    tcp_offset_xyz_m:
+    - 0.0
+    - 0.0
+    - 0.0
+    use_sim_time: false
+

@@ -1,0 +1,21 @@
+/arm_node:
+  ros__parameters:
+    allow_enable: true
+    allow_motion: false
+    base_frame: base_link
+    can_iface: can1
+    flange_frame: flange
+    gripper_max_width_m: 0.08
+    joint_names:
+    - joint1
+    - joint2
+    - joint3
+    - joint4
+    - joint5
+    - joint6
+    max_speed_ratio: 0.5
+    publish_hz: 30.0
+    publish_tf: true
+    publish_velocity: false
+    use_sim_time: false
+

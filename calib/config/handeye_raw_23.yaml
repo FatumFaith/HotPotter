@@ -1,0 +1,13 @@
+# 由 hotpotter_calib_web 生成，请勿手改
+parent_frame: flange
+child_frame: camera_color_optical_frame
+translation_mm: [-8.56, -94.71, 27.77]
+rotation_quat_xyzw: [0.011013, 0.011964, 0.027759, 0.999482]
+meta:
+  method: Park
+  samples: 23
+  target_tag_id: 2
+  target_spread_mm: 5.93
+  target_spread_deg: 1.82
+  session: session_20261205_215010
+  date: "2026-12-05T22:01:43"
