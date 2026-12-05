@@ -981,8 +981,28 @@ class HotpotOSBackend(Node):
             time.sleep(0.08)
         raise TimeoutError(f"关节直达超时（>{timeout_s:.0f}s）")
 
-    def _move_tcp_direct(self, tcp_xyz_m: tuple[float, float, float], tcp_rpy_deg: tuple[float, float, float], speed_pct: int, timeout_s: float = 15.0) -> None:
-        """把目标指尖（tcp_link）位姿换算为法兰位姿，直接发给 PiPER EndPoseCtrl。"""
+    @staticmethod
+    def _tilt_tcp_T_outward(T_base_tcp: np.ndarray, tilt_deg: float) -> np.ndarray:
+        """保持指尖位置 (x,y,z) 不变，绕水平切向轴向外微倾 tilt_deg°，释放 PiPER-X 的 J4 (±89°) 限位。"""
+        if abs(tilt_deg) < 1e-6:
+            return T_base_tcp
+        x, y = float(T_base_tcp[0, 3]), float(T_base_tcp[1, 3])
+        theta = math.atan2(y, x) if (x * x + y * y) > 1e-6 else 0.0
+        u_t = np.array([-math.sin(theta), math.cos(theta), 0.0], dtype=float)
+        R_tilt, _ = cv2.Rodrigues(u_t * (-math.radians(tilt_deg)))
+        out = T_base_tcp.copy()
+        out[:3, :3] = R_tilt @ T_base_tcp[:3, :3]
+        return out
+
+    def _move_tcp_direct(
+        self,
+        tcp_xyz_m: tuple[float, float, float],
+        tcp_rpy_deg: tuple[float, float, float],
+        speed_pct: int,
+        timeout_s: float = 15.0,
+        auto_tilt: bool = True,
+    ) -> None:
+        """把目标指尖（tcp_link）位姿换算为法兰位姿，直接发给 PiPER EndPoseCtrl；遇 J4/逆解超限时自动向外微倾重试。"""
         self._ensure_can()
         x, y, z = tcp_xyz_m
         if z < self.min_z_m:
@@ -990,45 +1010,67 @@ class HotpotOSBackend(Node):
         if math.sqrt(x * x + y * y + z * z) > self.max_radius_m:
             raise ValueError(f"目标超出工作空间半径 {self.max_radius_m*1000:.0f}mm")
 
-        T_base_tcp = make_T_rpy_deg(tcp_xyz_m, tcp_rpy_deg)
-        T_base_flange = T_base_tcp @ self.T_tcp_flange
-        fx, fy, fz = [float(v) for v in T_base_flange[:3, 3]]
-        fr, fp, fyaw = rot_to_rpy_rad(T_base_flange[:3, :3])
-
+        base_T_tcp = make_T_rpy_deg(tcp_xyz_m, tcp_rpy_deg)
         spd = max(1, min(50, int(speed_pct)))
-        X = int(round(fx * M_TO_UM))
-        Y = int(round(fy * M_TO_UM))
-        Z = int(round(fz * M_TO_UM))
-        RX = int(round(fr * RAD_TO_DEG1000))
-        RY = int(round(fp * RAD_TO_DEG1000))
-        RZ = int(round(fyaw * RAD_TO_DEG1000))
+        tilts = [0.0, 15.0, 25.0, 35.0, 45.0, -15.0, -25.0] if auto_tilt else [0.0]
 
-        with self._can_lock:
-            self.piper.MotionCtrl_2(0x01, 0x00, spd, 0x00)
-            self.piper.EndPoseCtrl(X, Y, Z, RX, RY, RZ)
+        for ti, tilt_deg in enumerate(tilts):
+            T_base_tcp = self._tilt_tcp_T_outward(base_T_tcp, tilt_deg)
+            T_base_flange = T_base_tcp @ self.T_tcp_flange
+            fx, fy, fz = [float(v) for v in T_base_flange[:3, 3]]
+            fr, fp, fyaw = rot_to_rpy_rad(T_base_flange[:3, :3])
 
-        t0 = time.monotonic()
-        while time.monotonic() - t0 < timeout_s:
-            if self._cancel_event.is_set():
-                raise RuntimeError("任务已被安全中断")
-            with self._lock:
-                cur_T = self._flange_T
-                ast = self._arm_status
-            if ast != 0x00:
-                if ast in (0x02, 0x03, 0x04):
-                    self._soft_clear_ik_error()
-                raise RuntimeError(f"机械臂状态异常：{ARM_STATUS_NAMES.get(ast, hex(ast))}（已自动原地软清错、保持使能）")
-            if cur_T is not None:
-                dist_mm = float(np.linalg.norm(cur_T[:3, 3] - T_base_flange[:3, 3]) * 1000.0)
-                r_err = rot_err_deg(cur_T[:3, :3], T_base_flange[:3, :3])
-                if dist_mm <= 4.0 and r_err <= 3.0:
-                    time.sleep(0.25)
-                    return
+            X = int(round(fx * M_TO_UM))
+            Y = int(round(fy * M_TO_UM))
+            Z = int(round(fz * M_TO_UM))
+            RX = int(round(fr * RAD_TO_DEG1000))
+            RY = int(round(fp * RAD_TO_DEG1000))
+            RZ = int(round(fyaw * RAD_TO_DEG1000))
+
             with self._can_lock:
                 self.piper.MotionCtrl_2(0x01, 0x00, spd, 0x00)
                 self.piper.EndPoseCtrl(X, Y, Z, RX, RY, RZ)
-            time.sleep(0.08)
-        raise TimeoutError(f"末端位姿直达超时（>{timeout_s:.0f}s，请确认目标在可达范围内）")
+
+            t0 = time.monotonic()
+            ik_rejected = False
+            last_ast = 0x00
+            while time.monotonic() - t0 < timeout_s:
+                if self._cancel_event.is_set():
+                    raise RuntimeError("任务已被安全中断")
+                with self._lock:
+                    cur_T = self._flange_T
+                    ast = self._arm_status
+                if ast != 0x00:
+                    last_ast = ast
+                    if ast in (0x02, 0x03, 0x04):
+                        self._soft_clear_ik_error()
+                        ik_rejected = True
+                        break
+                    raise RuntimeError(f"机械臂状态异常：{ARM_STATUS_NAMES.get(ast, hex(ast))}")
+                if cur_T is not None:
+                    dist_mm = float(np.linalg.norm(cur_T[:3, 3] - T_base_flange[:3, 3]) * 1000.0)
+                    r_err = rot_err_deg(cur_T[:3, :3], T_base_flange[:3, :3])
+                    if dist_mm <= 4.0 and r_err <= 3.0:
+                        if abs(tilt_deg) > 1e-3:
+                            self._log_task(f"[自动微倾] 已以向外微倾 {tilt_deg:+.0f}° 顺利到达目标（避开 J4 限位）")
+                        time.sleep(0.25)
+                        return
+                with self._can_lock:
+                    self.piper.MotionCtrl_2(0x01, 0x00, spd, 0x00)
+                    self.piper.EndPoseCtrl(X, Y, Z, RX, RY, RZ)
+                time.sleep(0.08)
+
+            if ik_rejected:
+                if ti + 1 < len(tilts):
+                    self._log_task(
+                        f"[自动微倾] 倾角 {tilt_deg:+.0f}° 触发 {ARM_STATUS_NAMES.get(last_ast, hex(last_ast))}，"
+                        f"已原地软清错，自动尝试 {tilts[ti + 1]:+.0f}°..."
+                    )
+                    continue
+                raise RuntimeError(
+                    f"机械臂状态异常：{ARM_STATUS_NAMES.get(last_ast, hex(last_ast))}（已尝试全部微倾角仍超限，已原地软清错保持使能）"
+                )
+            raise TimeoutError(f"末端位姿直达超时（>{timeout_s:.0f}s，请确认目标在可达范围内）")
 
     def _set_gripper_direct(self, width_mm: float, effort: float = 0.6) -> None:
         self._ensure_can()
