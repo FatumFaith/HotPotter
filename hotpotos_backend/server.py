@@ -1439,9 +1439,8 @@ class HotpotOSBackend(Node):
         if self.hotpotos_submit_pub.get_subscription_count() <= 0:
             return False, "HotpotOS Task Manager 未在线（请先启动 python3 -m hotpotos.real_task_manager）"
         tid = str(uuid.uuid4())
+        # HotpotOS task_protocol 严格校验只允许 {"task_id", "food_tag_id"}；pot_target_id 已通过 planner_real.yaml 热重载生效
         payload: dict = {"task_id": tid, "food_tag_id": int(food_tag_id)}
-        if pt_id:
-            payload["pot_target_id"] = pt_id
         self.hotpotos_submit_pub.publish(String(data=json.dumps(payload)))
         extra = f", pot_target={pt_id}" if pt_id else ""
         self._log_task(f"已向 HotpotOS 下发任务 #{tid[:8]}（food_tag_id={food_tag_id}{extra}）")
