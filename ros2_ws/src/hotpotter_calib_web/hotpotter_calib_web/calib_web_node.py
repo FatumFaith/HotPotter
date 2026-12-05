@@ -217,6 +217,7 @@ class CalibWeb(Node):
         self.last_error = ""
 
         self._lock = threading.Lock()
+        self._preview_lock = threading.Lock()
         self._jpeg: bytes | None = None
         self._frames: deque = deque(maxlen=120)  # (stamp, jpeg bytes)
         self._frame_seq = 0
@@ -262,19 +263,22 @@ class CalibWeb(Node):
 
     # ------------------------------ 回调 ------------------------------
     def _on_info(self, msg: CameraInfo) -> None:
-        if self._K is None:
-            self._K = np.array(msg.k, dtype=np.float64).reshape(3, 3)
+        self._K = np.array(msg.k, dtype=np.float64).reshape(3, 3)
 
     def _preview_tick(self) -> None:
-        """只有网页在看流时才做低帧率预览检测，没客户端就完全不检测。"""
+        """只有网页在看流时才做预览检测，非阻塞防重入。"""
         if self._stream_clients <= 0:
             return
         if not self.client.service_is_ready():
+            return
+        if not self._preview_lock.acquire(blocking=False):
             return
         try:
             self.detect_once()
         except Exception as exc:
             self.get_logger().warn(f"预览检测失败：{exc}", throttle_duration_sec=10.0)
+        finally:
+            self._preview_lock.release()
 
     def _on_joints(self, msg: JointState) -> None:
         if len(msg.position) >= 6:
@@ -297,8 +301,6 @@ class CalibWeb(Node):
 
     def _on_dets(self, msg: DetectionArray) -> None:
         """兼容 continuous 模式；on_demand 模式下用服务结果。"""
-        if not msg.detections:
-            return
         stamp = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
         with self._lock:
             self._last_det = {

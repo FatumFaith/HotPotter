@@ -38,7 +38,7 @@ import rclpy
 import yaml
 from cv_bridge import CvBridge
 from geometry_msgs.msg import PoseStamped, TransformStamped
-from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile
@@ -223,15 +223,16 @@ class DetectorNode(Node):
         self._detect_count = 0
         self._cont_hist: deque[dict[int, Detection]] = deque(maxlen=self.confirm_frames)
 
-        group = ReentrantCallbackGroup()
+        sub_group = ReentrantCallbackGroup()
+        srv_group = MutuallyExclusiveCallbackGroup()
         img_qos = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=1)
-        self.create_subscription(CameraInfo, self.info_topic, self._on_info, 10, callback_group=group)
-        self.create_subscription(Image, self.image_topic, self._on_image, img_qos, callback_group=group)
+        self.create_subscription(CameraInfo, self.info_topic, self._on_info, 10, callback_group=sub_group)
+        self.create_subscription(Image, self.image_topic, self._on_image, img_qos, callback_group=sub_group)
         if self.use_depth_check:
-            self.create_subscription(Image, self.depth_topic, self._on_depth, img_qos, callback_group=group)
+            self.create_subscription(Image, self.depth_topic, self._on_depth, img_qos, callback_group=sub_group)
         self.result_pub = self.create_publisher(DetectionArray, "/detector/result", 10)
         self.tf_broadcaster = TransformBroadcaster(self) if self.publish_tf else None
-        self.create_service(Detect, "/detector/detect", self._on_detect, callback_group=group)
+        self.create_service(Detect, "/detector/detect", self._on_detect, callback_group=srv_group)
 
         self.get_logger().info(
             f"detector 就绪：{family}，默认黑框 {self.tag_size_m * 1000:.1f} mm，"
@@ -627,7 +628,7 @@ class DetectorNode(Node):
 def main(args=None) -> None:
     rclpy.init(args=args)
     node = DetectorNode()
-    executor = MultiThreadedExecutor(num_threads=2)
+    executor = MultiThreadedExecutor(num_threads=4)
     executor.add_node(node)
     try:
         executor.spin()
