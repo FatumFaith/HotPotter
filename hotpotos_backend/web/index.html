@@ -195,6 +195,14 @@
             <span class="hint">到达时在抓点上方多高悬停（默认 0.02m）</span>
           </div>
           <div class="field">
+            <label>锅上方悬停偏置 pot-above-z (米，默认 0.09)</label>
+            <div class="row" style="gap:6px">
+              <input type="number" id="pk-pot-above-z" value="0.09" min="0.01" max="0.25" step="0.01" style="flex:1">
+              <button class="sm" id="btn-save-pot-above" title="保存为后端默认锅上方偏置">存默认</button>
+            </div>
+            <span class="hint">move_to_pot 先到锅目标上方多少米（默认 90mm）再下放</span>
+          </div>
+          <div class="field">
             <label>放下高度偏置 place-z (米)</label>
             <input type="number" id="pk-place-z" value="0.02" step="0.005">
             <span class="hint">到放置位后向下探出多少米再松爪</span>
@@ -417,12 +425,18 @@ $("btn-save-lift").onclick = async () => {
   toast(r.message, r.ok);
   refresh();
 };
+$("btn-save-pot-above").onclick = async () => {
+  const r = await post("/api/config", { pot_above_z_m: Number($("pk-pot-above-z").value) });
+  toast(r.message, r.ok);
+  refresh();
+};
 $("btn-run-pick").onclick = async () => {
   const r = await post("/api/task/pick", {
     tag_id: Number($("pk-tag").value),
     grasp_z_m: Number($("pk-grasp-z").value),
     pre_z_m: Number($("pk-pre-z").value),
     lift_z_m: Number($("pk-lift-z").value),
+    pot_above_z_m: Number($("pk-pot-above-z").value),
     place_z_m: Number($("pk-place-z").value),
     place_pot_target_id: $("pk-place-pot").value,
     place_pose: $("pk-place-pose").value,
@@ -693,6 +707,7 @@ async function refresh() {
 
   if (!cfgInit && s.config) {
     if (s.config.lift_z_m !== undefined) $("pk-lift-z").value = s.config.lift_z_m;
+    if (s.config.pot_above_z_m !== undefined) $("pk-pot-above-z").value = s.config.pot_above_z_m;
     if (s.config.pot_tag_id !== undefined) $("pt-pot-tag").value = s.config.pot_tag_id;
     cfgInit = true;
   }

@@ -252,8 +252,11 @@ class PoseStore:
 class BackendConfigStore:
     DEFAULTS = {
         "lift_z_m": 0.04,
+        "pot_above_z_m": 0.09,
         "pot_tag_id": 2,
         "active_pot_target_id": "",
+        "ros_topdown_rpy_deg": [180.0, 0.0, -90.0],
+        "ros_force_topdown": True,
     }
 
     def __init__(self, path: Path) -> None:
@@ -288,6 +291,15 @@ class BackendConfigStore:
                 if not (0.0 <= val <= 0.25):
                     raise ValueError("lift_z_m 需在 0.0 ~ 0.25 米之间")
                 self.data["lift_z_m"] = round(val, 4)
+            if "pot_above_z_m" in patch and patch["pot_above_z_m"] != "":
+                val = float(patch["pot_above_z_m"])
+                if not (0.0 <= val <= 0.25):
+                    raise ValueError("pot_above_z_m 需在 0.0 ~ 0.25 米之间")
+                self.data["pot_above_z_m"] = round(val, 4)
+            if "ros_force_topdown" in patch:
+                self.data["ros_force_topdown"] = bool(patch["ros_force_topdown"])
+            if "ros_topdown_rpy_deg" in patch and isinstance(patch["ros_topdown_rpy_deg"], list) and len(patch["ros_topdown_rpy_deg"]) == 3:
+                self.data["ros_topdown_rpy_deg"] = [round(float(v), 2) for v in patch["ros_topdown_rpy_deg"]]
             if "pot_tag_id" in patch and patch["pot_tag_id"] != "":
                 val = int(patch["pot_tag_id"])
                 if val < 0:
@@ -1123,6 +1135,8 @@ class HotpotOSBackend(Node):
         pre_z = float(params.get("pre_z_m", 0.02))
         lift_z_raw = params.get("lift_z_m", "")
         lift_z = float(cfg["lift_z_m"]) if lift_z_raw in ("", None) else float(lift_z_raw)
+        pot_above_raw = params.get("pot_above_z_m", "")
+        pot_above_z = float(cfg.get("pot_above_z_m", 0.09)) if pot_above_raw in ("", None) else float(pot_above_raw)
         place_z = float(params.get("place_z_m", 0.02))
         place_pose = str(params.get("place_pose", "")).strip()
         place_pot_target_id = str(params.get("place_pot_target_id", "")).strip()
@@ -1181,9 +1195,10 @@ class HotpotOSBackend(Node):
                 T_base_tgt = T_base_pot @ T_pot_tgt
                 tx, ty, tz = [float(v) for v in T_base_tgt[:3, 3]]
                 drop_z = max(tz + float(pt.get("z_offset_m", 0.0)) + place_z, self.min_z_m)
-                above_z = drop_z + max(lift_z, 0.02)
+                above_z = drop_z + max(pot_above_z, 0.01)
                 self._log_task(
-                    f"锅目标「{place_pot_target_id}」基座坐标=({tx*1000:.1f}, {ty*1000:.1f}, {drop_z*1000:.1f})mm，上方={above_z*1000:.1f}mm",
+                    f"锅目标「{place_pot_target_id}」基座坐标=({tx*1000:.1f}, {ty*1000:.1f}, {drop_z*1000:.1f})mm，"
+                    f"先到锅上方 +{pot_above_z*1000:.0f}mm（Z={above_z*1000:.1f}mm）再下放",
                     "移至锅上方",
                 )
                 self._move_tcp_direct((tx, ty, above_z), tuple(rpy), spd)
@@ -1191,7 +1206,8 @@ class HotpotOSBackend(Node):
                 self._move_tcp_direct((tx, ty, drop_z), tuple(rpy), max(10, spd))
                 self._set_gripper_direct(open_mm)
                 if lift_z > 1e-4:
-                    self._move_tcp_direct((tx, ty, above_z), tuple(rpy), spd)
+                    retreat_z = drop_z + lift_z
+                    self._move_tcp_direct((tx, ty, retreat_z), tuple(rpy), spd)
                 self._log_task(f"已在锅目标「{place_pot_target_id}」完成放下")
             elif place_pose:
                 item = self.pose_store.get(place_pose)
@@ -1413,6 +1429,9 @@ class HotpotOSBackend(Node):
             req = gh.request
             spd = max(1, min(50, int(round(float(req.speed_ratio or 0.15) * 100.0))))
             try:
+                cfg = self.cfg_store.get_all()
+                force_td = bool(cfg.get("ros_force_topdown", True))
+                td_rpy = tuple(float(v) for v in cfg.get("ros_topdown_rpy_deg", [180.0, 0.0, -90.0]))
                 resolved: list[PoseStamped] = []
                 for idx, wp in enumerate(req.waypoints):
                     if (req.frame or "base").lower() == "camera":
@@ -1424,12 +1443,22 @@ class HotpotOSBackend(Node):
                         if Tb is None:
                             raise RuntimeError(f"wp#{idx} 相机系转换失败")
                         xyz = tuple(float(v) for v in Tb[:3, 3])
-                        rpy = tuple(math.degrees(v) for v in rot_to_rpy_rad(Tb[:3, :3]))
+                        R_wp = Tb[:3, :3]
                     else:
                         p, q = wp.pose.position, wp.pose.orientation
                         xyz = (float(p.x), float(p.y), float(p.z))
-                        rpy = tuple(math.degrees(v) for v in rot_to_rpy_rad(quat_to_rot((q.x, q.y, q.z, q.w))))
-                    self._log_task(f"[ROS Action] wp#{idx+1}/{len(req.waypoints)} -> {[round(v*1000,1) for v in xyz]}mm", "ROS 途径点")
+                        R_wp = quat_to_rot((q.x, q.y, q.z, q.w))
+
+                    # AprilTag 的 +Z 朝上，若直接当作 TCP 姿态会导致夹爪倒扣超限；默认统一修正为竖直向下抓取姿态
+                    if force_td or float(R_wp[2, 2]) > 0.0:
+                        rpy = td_rpy
+                    else:
+                        rpy = tuple(math.degrees(v) for v in rot_to_rpy_rad(R_wp))
+
+                    self._log_task(
+                        f"[ROS Action] wp#{idx+1}/{len(req.waypoints)} -> {[round(v*1000,1) for v in xyz]}mm rpy={[round(v,1) for v in rpy]}°",
+                        "ROS 途径点",
+                    )
                     gh.publish_feedback(ExecuteWaypoints.Feedback(current_index=idx, total=len(req.waypoints), dist_mm=0.0))
                     self._move_tcp_direct(xyz, rpy, spd)
                     resolved.append(wp)
