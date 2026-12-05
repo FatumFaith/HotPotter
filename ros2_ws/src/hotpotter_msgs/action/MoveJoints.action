@@ -1,0 +1,10 @@
+# 关节空间运动到指定 6 轴角度（支持中途 Cancel 与进度 Feedback）
+float64[6] joints_rad
+float64 speed_ratio    # (0, 0.5]，control 侧二次钳制
+float64 settle_sec     # 到位后停稳等待时间（秒），<=0 表示使用节点默认值
+---
+bool success
+string message
+---
+float64 max_joint_err_deg
+float64 elapsed_sec

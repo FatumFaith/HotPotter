@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>hotpotter_arm</name>
+  <version>0.1.0</version>
+  <description>PiPER-X 反馈节点：joint_states / flange_pose / gripper_state + TF</description>
+  <maintainer email="dev@example.com">hotpotter</maintainer>
+  <license>Apache-2.0</license>
+
+  <depend>rclpy</depend>
+  <depend>sensor_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>std_srvs</depend>
+  <depend>tf2_ros</depend>
+  <depend>hotpotter_msgs</depend>
+  <exec_depend>piper_sdk</exec_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

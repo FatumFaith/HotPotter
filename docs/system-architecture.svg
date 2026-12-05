@@ -1,0 +1,132 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 850" width="1160" height="850" font-family="'Noto Sans CJK SC','Source Han Sans SC','Microsoft YaHei',sans-serif">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#5b7fa6"/>
+    </marker>
+    <marker id="ad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#c08a3e"/>
+    </marker>
+    <style>
+      .box   { stroke-width:1.3; rx:9; }
+      .t     { font-size:14px; font-weight:700; fill:#1f2d3a; }
+      .s     { font-size:11px; fill:#5b6b7c; }
+      .st    { font-size:10.5px; fill:#3d4f60; }
+      .lb    { font-size:10px; fill:#3f6b96; }
+      .lbd   { font-size:10px; fill:#a8762f; }
+      .ph    { font-size:13px; font-weight:700; fill:#33475b; }
+      .it    { font-size:10.5px; fill:#33475b; }
+      .its   { font-size:9.5px; fill:#7a8899; }
+      .note  { font-size:10.5px; fill:#8a6d3b; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1160" height="850" fill="#ffffff"/>
+  <text x="30" y="34" font-size="20" font-weight="700" fill="#16222e">HotPotter 抓取系统 v0.4 · 节点与数据流</text>
+  <text x="30" y="56" font-size="12" fill="#6b7b8c">PiPER X + Gemini 305 + tag25h9 · 实线=请求/指令，虚线=回执/反馈</text>
+
+  <!-- Task Manager -->
+  <rect class="box" x="310" y="92" width="280" height="62" fill="#f3f0fb" stroke="#8b7bc0"/>
+  <text class="t" x="450" y="118" text-anchor="middle">Task Manager</text>
+  <text class="s" x="450" y="138" text-anchor="middle">下发 task_id + food_tag_id / 汇总</text>
+
+  <!-- global_planner -->
+  <rect class="box" x="170" y="192" width="560" height="180" fill="#eef4fb" stroke="#6f93bd"/>
+  <text class="t" x="450" y="216" text-anchor="middle">global_planner　（状态机 + 途径点生成）</text>
+  <text class="st" x="200" y="242">S0 IDLE　　　　 等待 task</text>
+  <text class="st" x="200" y="260">S1 DETECT　　　 视角1 看锅 → 视角2 看食物 → 回位</text>
+  <text class="st" x="200" y="278">S2 MOVE_TO_FOOD　食物位姿 → 抓取位 → 途径点</text>
+  <text class="st" x="200" y="296">S3 GRAB　　　　 只闭合夹爪（不校验成败）</text>
+  <text class="st" x="200" y="314">S4 MOVE_TO_POT　抬升 → 锅上方 → 放置位</text>
+  <text class="st" x="200" y="332">S5 RELEASE　　　只打开夹爪（不校验）</text>
+  <text class="st" x="200" y="350">S6 RETURN　　　 go_home 回零位</text>
+  <text class="st" x="200" y="364">超时统一进 ERROR</text>
+
+  <!-- detector -->
+  <rect class="box" x="120" y="420" width="260" height="90" fill="#f1f9f2" stroke="#6aa87a"/>
+  <text class="t" x="250" y="446" text-anchor="middle">detector</text>
+  <text class="s" x="250" y="466" text-anchor="middle">25h9 检测 · 板 PnP · 歧义消解</text>
+  <text class="s" x="250" y="484" text-anchor="middle">只输出相机系位姿 + stamp</text>
+  <text class="s" x="250" y="500" text-anchor="middle">不参与手眼 / 基座变换</text>
+
+  <!-- 说明：MoveIt 并入 -->
+  <rect class="box" x="520" y="420" width="260" height="90" fill="#fafafa" stroke="#b9c0c8" stroke-dasharray="5 4"/>
+  <text class="t" x="650" y="446" text-anchor="middle" fill="#7a8899">MoveIt（可选）</text>
+  <text class="s" x="650" y="466" text-anchor="middle">已并入 Control 内部</text>
+  <text class="s" x="650" y="484" text-anchor="middle">默认：途径点插值</text>
+  <text class="s" x="650" y="502" text-anchor="middle">需要避障时才调用</text>
+
+  <!-- Control -->
+  <rect class="box" x="170" y="560" width="560" height="100" fill="#fff8ea" stroke="#d9a45a"/>
+  <text class="t" x="450" y="588" text-anchor="middle">Control　唯一的运动出口</text>
+  <text class="s" x="450" y="608" text-anchor="middle">坐标转换（按 stamp 查 joint 缓冲）· 途径点执行 · 插值 · 限幅</text>
+  <text class="s" x="450" y="626" text-anchor="middle">夹爪 · 到位判定 · 内部可选调 MoveIt</text>
+  <text class="s" x="450" y="646" text-anchor="middle">transform · execute_waypoints · move_joints · go_home · gripper</text>
+
+  <!-- Arm -->
+  <rect class="box" x="250" y="690" width="400" height="80" fill="#f4f6f8" stroke="#8a99a8"/>
+  <text class="t" x="450" y="718" text-anchor="middle">Arm（PiPER X · arm_bridge）</text>
+  <text class="s" x="450" y="738" text-anchor="middle">只发状态、只收指令</text>
+
+  <!-- 箭头 -->
+  <line x1="450" y1="154" x2="450" y2="188" stroke="#5b7fa6" stroke-width="1.4" marker-end="url(#a)"/>
+  <text class="lb" x="458" y="176">task / event</text>
+
+  <line x1="235" y1="372" x2="235" y2="416" stroke="#5b7fa6" stroke-width="1.4" marker-end="url(#a)"/>
+  <text class="lb" x="242" y="394">detect</text>
+  <line x1="272" y1="416" x2="272" y2="376" stroke="#5b7fa6" stroke-width="1.4" marker-end="url(#a)"/>
+  <text class="lb" x="279" y="410">T_cam_tag</text>
+
+  <line x1="650" y1="558" x2="650" y2="514" stroke="#c08a3e" stroke-width="1.3" stroke-dasharray="6 4" marker-end="url(#ad)"/>
+  <text class="lbd" x="657" y="540">内部调用</text>
+
+  <line x1="424" y1="372" x2="424" y2="556" stroke="#5b7fa6" stroke-width="1.5" marker-end="url(#a)"/>
+  <text class="lb" x="410" y="480" transform="rotate(-90 410 480)" text-anchor="middle">service 调用</text>
+
+  <line x1="492" y1="556" x2="492" y2="376" stroke="#c08a3e" stroke-width="1.3" stroke-dasharray="6 4" marker-end="url(#ad)"/>
+  <text class="lbd" x="500" y="480" transform="rotate(-90 500 480)" text-anchor="middle">success / resolved_base</text>
+
+  <line x1="450" y1="660" x2="450" y2="686" stroke="#5b7fa6" stroke-width="1.4" marker-end="url(#a)"/>
+  <text class="lb" x="458" y="676">/executor/joint_cmd 100 Hz</text>
+
+  <line x1="580" y1="690" x2="580" y2="664" stroke="#c08a3e" stroke-width="1.3" stroke-dasharray="6 4" marker-end="url(#ad)"/>
+  <text class="lbd" x="588" y="680">joint / flange / gripper 状态</text>
+
+  <!-- 右栏 A -->
+  <rect class="box" x="790" y="92" width="330" height="300" fill="#fbfbfd" stroke="#c3ccd8"/>
+  <text class="ph" x="806" y="116">接口（v0.4）</text>
+  <text class="its" x="806" y="140">服务</text>
+  <text class="it" x="806" y="162">/control/transform</text>
+  <text class="its" x="806" y="179">camera → base，按 stamp（新增）</text>
+  <text class="it" x="806" y="200">/control/execute_waypoints</text>
+  <text class="its" x="806" y="217">frame=camera|base，带 stamp</text>
+  <text class="it" x="806" y="238">/control/move_joints</text>
+  <text class="it" x="806" y="258">/control/go_home</text>
+  <text class="it" x="806" y="278">/control/gripper</text>
+  <text class="it" x="806" y="298">/detector/detect</text>
+  <text class="its" x="806" y="315">min_stamp_sec + want_ids</text>
+  <text class="its" x="806" y="340">话题</text>
+  <text class="it" x="806" y="360">/arm/joint_states</text>
+  <text class="its" x="1006" y="360">100 Hz</text>
+  <text class="it" x="806" y="380">/executor/joint_cmd</text>
+  <text class="its" x="1006" y="380">100 Hz</text>
+
+  <!-- 右栏 B -->
+  <rect class="box" x="790" y="412" width="330" height="320" fill="#fff8ea" stroke="#d9a45a"/>
+  <text class="ph" x="806" y="436">五条铁律</text>
+  <text class="it" x="806" y="458">R1　只有 Control 能指挥 Arm</text>
+  <text class="it" x="806" y="478">R2　GRAB / RELEASE 不含移动</text>
+  <text class="it" x="806" y="498">R3　按检测帧 stamp 查 joint 缓冲</text>
+  <text class="it" x="806" y="518">R4　途径点由 global_planner 生成</text>
+  <text class="it" x="806" y="538">R5　两视角各用各的 stamp</text>
+  <text class="its" x="806" y="562">Control 只做变换 + 执行</text>
+  <text class="it" x="806" y="586">参数全部可调</text>
+  <text class="its" x="806" y="604">ROS param / yaml / service 入参</text>
+  <text class="its" x="806" y="622">观测位：写死关节角（views.yaml）</text>
+  <text class="its" x="806" y="640">speed_ratio 默认 0.3，上限 0.5</text>
+  <text class="its" x="806" y="670">待确认</text>
+  <text class="its" x="806" y="690">· 锅 / 食物 tag 是否同框</text>
+  <text class="its" x="806" y="708">· food_tag_id 非法时怎么办</text>
+
+  <text class="note" x="40" y="800">※ frame=camera 时 stamp 必填，Control 按该时刻的 flange 位姿转换；无 stamp 直接拒绝。</text>
+  <text class="note" x="40" y="820">※ GRAB 后不能直接水平移动（首途经点=抬升点）；RELEASE 后不能直接回零（首途经点=撤离点）。</text>
+</svg>

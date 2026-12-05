@@ -1,0 +1,11 @@
+# 请求一次检测结果
+# min_stamp_sec：只接受不早于此时刻（秒，Unix 时间）的帧，用于「等新结果」
+# want_ids：只返回这些 id；空数组 = 全部
+
+float64 min_stamp_sec
+int32[] want_ids
+float64 wait_timeout_s
+---
+bool success
+hotpotter_msgs/DetectionArray detections
+string message

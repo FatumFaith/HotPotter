@@ -1,0 +1,13 @@
+# 执行由 global_planner 生成的途径点列表（支持中途 Cancel 与逐点 Feedback）
+string frame                            # "base" | "camera"
+std_msgs/Header header                  # frame="camera" 时 stamp 必填（图像采集时刻）
+geometry_msgs/PoseStamped[] waypoints
+float64 speed_ratio                     # (0, 0.5]
+---
+bool success
+geometry_msgs/PoseStamped[] resolved_base
+string message
+---
+uint32 current_index
+uint32 total
+float64 dist_mm

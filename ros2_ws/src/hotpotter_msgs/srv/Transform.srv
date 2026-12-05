@@ -1,0 +1,6 @@
+# 相机光学系位姿 -> 机械臂基座系位姿（按 pose_in.header.stamp 查历史法兰位姿，遵守 R3）
+geometry_msgs/PoseStamped pose_in
+---
+bool success
+geometry_msgs/PoseStamped pose_out
+string message

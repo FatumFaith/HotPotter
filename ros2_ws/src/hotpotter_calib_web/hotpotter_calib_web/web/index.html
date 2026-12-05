@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HotPotter 手眼标定</title>
+<style>
+  :root {
+    --bg: #0f1216; --panel: #171c22; --line: #262d36;
+    --fg: #d8dee6; --muted: #8b97a5; --accent: #4aa3ff; --ok: #45c07a; --err: #e05c5c;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, "Noto Sans CJK SC", sans-serif; }
+  header { padding: 14px 20px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  header h1 { font-size: 16px; margin: 0 8px 0 0; font-weight: 600; }
+  header .spacer { flex: 1; }
+  .pill { padding: 3px 10px; border-radius: 999px; font-size: 12px; border: 1px solid var(--line); color: var(--muted); }
+  .pill.ok { color: var(--ok); border-color: #2b5f43; }
+  .pill.err { color: var(--err); border-color: #5f2b2b; }
+  main { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(340px, 1fr); gap: 16px; padding: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+  .card h2 { font-size: 13px; margin: 0 0 10px; color: var(--muted); font-weight: 600; letter-spacing: .04em; }
+  #stream { width: 100%; border-radius: 6px; background: #000; display: block; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+  button { background: #222a33; color: var(--fg); border: 1px solid var(--line); border-radius: 7px;
+           padding: 8px 14px; cursor: pointer; font-size: 13px; }
+  button:hover { border-color: #3a4654; background: #2a3441; }
+  button.primary { background: #1d4f82; border-color: #2b6cae; }
+  button.primary:hover { background: #23608f; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 5px 6px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 500; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .kv { display: grid; grid-template-columns: 92px 1fr; gap: 3px 10px; font-size: 12.5px; }
+  .kv div:nth-child(odd) { color: var(--muted); }
+  #msg { min-height: 20px; font-size: 12.5px; margin-top: 8px; }
+  #msg.ok { color: var(--ok); } #msg.err { color: var(--err); }
+  .scroll { max-height: 240px; overflow: auto; }
+  .calib { margin-top: 10px; display: none; }
+  .calib.show { display: block; }
+</style>
+</head>
+<body>
+<header>
+  <h1>HotPotter 手眼标定</h1>
+  <span class="pill" id="pill-img">视频 —</span>
+  <span class="pill" id="pill-det">检测服务 —</span>
+  <span class="pill" id="pill-arm">机械臂 —</span>
+  <span class="spacer"></span>
+  <span class="pill" id="pill-target">靶标 tag —</span>
+</header>
+
+<main>
+  <section class="card">
+    <h2>实时画面（检测按需触发，平时不跑）</h2>
+    <img id="stream" src="/stream.mjpg" alt="camera stream">
+    <div class="row" style="margin-top:12px">
+      <button id="btn-detect">检测一次</button>
+      <button class="primary" id="btn-capture">拍照采样（空格）</button>
+      <button id="btn-solve">解算</button>
+      <button id="btn-save">保存 yaml</button>
+      <button id="btn-reset">清空会话</button>
+    </div>
+    <div id="msg"></div>
+  </section>
+
+  <section>
+    <div class="card" style="margin-bottom:16px">
+      <h2>当前状态</h2>
+      <div class="kv">
+        <div>关节 (°)</div><div class="mono" id="joints">—</div>
+        <div>法兰位置</div><div class="mono" id="flange-pos">—</div>
+        <div>法兰姿态</div><div class="mono" id="flange-rpy">—</div>
+        <div>最近检测</div><div class="mono" id="last-det">—</div>
+        <div>采样要求</div><div class="mono" id="require">—</div>
+        <div>检测次数</div><div class="mono" id="det-calls">0</div>
+      </div>
+      <div class="calib" id="calib-box">
+        <h2 style="margin-top:14px">标定结果</h2>
+        <div class="kv">
+          <div>相机位置</div><div class="mono" id="cal-xyz">—</div>
+          <div>相机姿态</div><div class="mono" id="cal-rpy">—</div>
+          <div>平移离散</div><div class="mono" id="cal-spread">—</div>
+          <div>旋转离散</div><div class="mono" id="cal-rspread">—</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>样本 <span class="mono" id="sample-count">0</span></h2>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>#</th><th>法兰 z (mm)</th><th>tag z (mm)</th><th></th></tr></thead>
+          <tbody id="sample-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+async function api(path, method = "GET") {
+  const r = await fetch(path, { method });
+  return await r.json();
+}
+function say(text, ok) {
+  $("msg").textContent = text;
+  $("msg").className = ok ? "ok" : "err";
+}
+
+async function refresh() {
+  let s;
+  try { s = await api("/api/state"); } catch (e) { return; }
+
+  $("pill-img").textContent = s.image_ok ? "视频 ●" : "视频 —";
+  $("pill-img").className = "pill " + (s.image_ok ? "ok" : "err");
+
+  $("pill-det").textContent = s.detect_ready ? "检测服务 ●" : "检测服务 —";
+  $("pill-det").className = "pill " + (s.detect_ready ? "ok" : "err");
+
+  const armOk = s.joints_deg.length === 6 && s.flange;
+  $("pill-arm").textContent = armOk ? "机械臂 ●" : "机械臂 —";
+  $("pill-arm").className = "pill " + (armOk ? "ok" : "err");
+
+  const seen = s.last_det && s.last_det.ids.includes(s.target_tag_id);
+  $("pill-target").textContent = `靶标 tag ${s.target_tag_id} ` + (seen ? "●" : "○");
+  $("pill-target").className = "pill " + (seen ? "ok" : "");
+
+  $("joints").textContent = s.joints_deg.length ? s.joints_deg.join(", ") : "—";
+  if (s.flange) {
+    $("flange-pos").textContent = s.flange.xyz_mm.join(", ") + " mm";
+    $("flange-rpy").textContent = s.flange.rpy_deg.join(", ") + " °";
+  }
+  $("last-det").textContent = s.last_det
+    ? `ids ${JSON.stringify(s.last_det.ids)}  z=${s.last_det.xyz_mm ? (s.last_det.xyz_mm[2]/1000).toFixed(3) : "-"}m`
+    : "—";
+  $("det-calls").textContent = s.detect_calls;
+  const miss = (s.last_det && s.last_det.ids)
+    ? s.require_ids.filter(i => !s.last_det.ids.includes(i)) : s.require_ids;
+  $("require").textContent = `同时识别 ${JSON.stringify(s.require_ids)}`
+    + (miss.length ? `　缺 ${JSON.stringify(miss)}` : "　✓");
+  $("require").style.color = miss.length ? "#e05c5c" : "#45c07a";
+
+  $("sample-count").textContent = s.samples;
+
+  if (s.calibration) {
+    $("calib-box").classList.add("show");
+    $("cal-xyz").textContent = s.calibration.xyz_mm.join(", ") + " mm";
+    $("cal-rpy").textContent = s.calibration.rpy_deg.join(", ") + " °";
+    $("cal-spread").textContent = s.calibration.target_spread_mm + " mm";
+    $("cal-rspread").textContent = s.calibration.target_spread_deg + " °";
+  }
+}
+
+async function refreshSamples() {
+  const d = await api("/api/samples");
+  const samples = d.samples || [];
+  const body = $("sample-body");
+  body.innerHTML = "";
+  samples.forEach((s, i) => {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td class="mono">${i}</td>
+      <td class="mono">${s.flange.xyz_mm[2]}</td>
+      <td class="mono">${s.target.xyz_mm[2]}</td>`;
+    const td = document.createElement("td");
+    const b = document.createElement("button");
+    b.textContent = "删除";
+    b.onclick = async () => {
+      const r = await api(`/api/delete?i=${i}`, "POST");
+      say(r.message, r.ok);
+      refreshSamples();
+    };
+    td.appendChild(b);
+    tr.appendChild(td);
+    body.appendChild(tr);
+  });
+}
+
+$("btn-detect").onclick = async () => {
+  $("btn-detect").disabled = true;
+  const r = await api("/api/detect", "POST");
+  say(r.message, r.ok);
+  $("btn-detect").disabled = false;
+  refresh();
+};
+$("btn-capture").onclick = async () => {
+  $("btn-capture").disabled = true;
+  const r = await api("/api/capture", "POST");
+  say(r.message, r.ok);
+  $("btn-capture").disabled = false;
+  refresh(); refreshSamples();
+};
+$("btn-solve").onclick = async () => {
+  $("btn-solve").disabled = true;
+  const r = await api("/api/solve", "POST");
+  say(r.message, r.ok);
+  $("btn-solve").disabled = false;
+  refresh();
+};
+$("btn-save").onclick = async () => {
+  const r = await api("/api/save", "POST");
+  say(r.message, r.ok);
+};
+$("btn-reset").onclick = async () => {
+  if (!confirm("清空当前会话的所有样本？")) return;
+  const r = await api("/api/reset", "POST");
+  say(r.message, r.ok);
+  $("calib-box").classList.remove("show");
+  refresh(); refreshSamples();
+};
+
+document.addEventListener("keydown", (e) => {
+  if (e.code === "Space" && e.target === document.body) {
+    e.preventDefault();
+    $("btn-capture").click();
+  }
+});
+
+setInterval(refresh, 800);
+refresh();
+refreshSamples();
+</script>
+</body>
+</html>

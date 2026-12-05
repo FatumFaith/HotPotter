@@ -1,0 +1,8 @@
+# 回零位（支持中途 Cancel 与进度 Feedback）
+float64 speed_ratio    # (0, 0.5]
+---
+bool success
+string message
+---
+float64 max_joint_err_deg
+float64 elapsed_sec

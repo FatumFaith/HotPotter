@@ -1,0 +1,175 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 900" width="1160" height="900" font-family="'Noto Sans CJK SC','Source Han Sans SC','Microsoft YaHei',sans-serif">
+  <defs>
+    <marker id="arw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#5b7fa6"/>
+    </marker>
+    <style>
+      .band   { fill:#f5f8fc; stroke:#cfdae8; stroke-width:1; rx:10; }
+      .blabel { font-size:14px; font-weight:700; fill:#33475b; }
+      .box    { fill:#ffffff; stroke:#7aa2c8; stroke-width:1.2; rx:8; }
+      .box-hw { fill:#f7fbff; }
+      .box-drv{ fill:#eef6ff; }
+      .box-per{ fill:#f2f9f2; stroke:#6aa87a; }
+      .box-cal{ fill:#fff8ea; stroke:#d9a45a; }
+      .box-app{ fill:#eefaf2; stroke:#5aa87a; }
+      .box-io { fill:#fbfbfd; stroke:#b9c4d2; }
+      .title  { font-size:13.5px; font-weight:700; fill:#1f2d3a; }
+      .sub    { font-size:10.5px; fill:#5b6b7c; }
+      .flow   { font-size:9.5px;  fill:#3f6b96; }
+      .io     { font-size:11px; fill:#33475b; }
+      .io-sub { font-size:10px; fill:#7a8899; }
+      .phead  { font-size:13px; font-weight:700; fill:#33475b; }
+      .note   { font-size:10.5px; fill:#8a6d3b; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1160" height="900" fill="#ffffff"/>
+  <text x="30" y="34" font-size="20" font-weight="700" fill="#16222e">HotPotter 手眼标定系统架构</text>
+  <text x="30" y="56" font-size="12" fill="#6b7b8c">Gemini 305（腕部）+ PiPER X（桌面固定）+ tag25h9 2×2 标定板（id 0–3，黑框 23.4mm）</text>
+
+  <!-- ============ L0 硬件 ============ -->
+  <rect class="band" x="40" y="80" width="700" height="120"/>
+  <text class="blabel" x="56" y="102">L0　硬件</text>
+
+  <rect class="box box-hw" x="70" y="114" width="200" height="72"/>
+  <text class="title" x="170" y="140" text-anchor="middle">Gemini 305</text>
+  <text class="sub"   x="170" y="162" text-anchor="middle">腕部 · USB3.2 · 68g</text>
+
+  <rect class="box box-hw" x="290" y="114" width="200" height="72"/>
+  <text class="title" x="390" y="140" text-anchor="middle">PiPER X</text>
+  <text class="sub"   x="390" y="162" text-anchor="middle">桌面固定 · CAN 1Mbps</text>
+
+  <rect class="box box-hw" x="510" y="114" width="200" height="72"/>
+  <text class="title" x="610" y="140" text-anchor="middle">标定板 tag25h9 ×4</text>
+  <text class="sub"   x="610" y="162" text-anchor="middle">id 0–3 · 黑框 23.4mm</text>
+
+  <!-- 硬件 -> 驱动 -->
+  <line x1="170" y1="186" x2="170" y2="270" stroke="#5b7fa6" stroke-width="1.4" marker-end="url(#arw)"/>
+  <text class="flow" x="178" y="222">USB3.2</text>
+  <line x1="390" y1="186" x2="390" y2="270" stroke="#5b7fa6" stroke-width="1.4" marker-end="url(#arw)"/>
+  <text class="flow" x="398" y="222">CAN</text>
+
+  <!-- ============ L1 驱动 ============ -->
+  <rect class="band" x="40" y="240" width="700" height="120"/>
+  <text class="blabel" x="56" y="262">L1　驱动</text>
+
+  <rect class="box box-drv" x="70" y="274" width="200" height="72"/>
+  <text class="title" x="170" y="300" text-anchor="middle">orbbec_camera</text>
+  <text class="sub"   x="170" y="322" text-anchor="middle">Image + CameraInfo</text>
+
+  <rect class="box box-drv" x="290" y="274" width="200" height="72"/>
+  <text class="title" x="390" y="300" text-anchor="middle">piper_bridge</text>
+  <text class="sub"   x="390" y="322" text-anchor="middle">位姿 / 关节 / 运动</text>
+
+  <rect class="box box-io" x="510" y="274" width="200" height="72"/>
+  <text class="title" x="610" y="300" text-anchor="middle">robot_state_publisher</text>
+  <text class="sub"   x="610" y="322" text-anchor="middle">tf（可选）</text>
+
+  <!-- 驱动 -> 感知 -->
+  <line x1="170" y1="346" x2="170" y2="430" stroke="#5b7fa6" stroke-width="1.4" marker-end="url(#arw)"/>
+  <text class="flow" x="178" y="382">/camera/color/image_raw</text>
+  <text class="flow" x="178" y="397">/camera/color/camera_info</text>
+
+  <!-- ============ L2 感知 ============ -->
+  <rect class="band" x="40" y="400" width="700" height="120"/>
+  <text class="blabel" x="56" y="422">L2　感知</text>
+
+  <rect class="box box-per" x="70" y="434" width="200" height="72"/>
+  <text class="title" x="170" y="460" text-anchor="middle">tag_detector</text>
+  <text class="sub"   x="170" y="482" text-anchor="middle">25h9 检测 + 板 PnP</text>
+
+  <rect class="box box-per" x="290" y="434" width="200" height="72"/>
+  <text class="title" x="390" y="460" text-anchor="middle">board_model</text>
+  <text class="sub"   x="390" y="482" text-anchor="middle">板模型 + 多 tag 位姿</text>
+
+  <rect class="box box-io" x="510" y="434" width="200" height="72"/>
+  <text class="title" x="610" y="460" text-anchor="middle">tf2_ros</text>
+  <text class="sub"   x="610" y="482" text-anchor="middle">光学系 / 法兰系</text>
+
+  <!-- 感知 -> 标定 -->
+  <line x1="170" y1="506" x2="170" y2="590" stroke="#5b7fa6" stroke-width="1.4" marker-end="url(#arw)"/>
+  <text class="flow" x="178" y="542">/tag/board_pose</text>
+  <text class="flow" x="178" y="557">/tag/detections</text>
+
+  <!-- ============ L3 标定 ============ -->
+  <rect class="band" x="40" y="560" width="700" height="120"/>
+  <text class="blabel" x="56" y="582">L3　标定</text>
+
+  <rect class="box box-cal" x="70" y="594" width="200" height="72"/>
+  <text class="title" x="170" y="620" text-anchor="middle">handeye_calibrator</text>
+  <text class="sub"   x="170" y="642" text-anchor="middle">采样 · AX=XB · 验证</text>
+
+  <rect class="box box-cal" x="290" y="594" width="200" height="72"/>
+  <text class="title" x="390" y="620" text-anchor="middle">标定产物</text>
+  <text class="sub"   x="390" y="642" text-anchor="middle">handeye.yaml 等</text>
+
+  <rect class="box box-io" x="510" y="594" width="200" height="72"/>
+  <text class="title" x="610" y="620" text-anchor="middle">calib/scripts</text>
+  <text class="sub"   x="610" y="642" text-anchor="middle">自标定 / 解算 / 验证</text>
+
+  <!-- 标定 -> 应用 -->
+  <line x1="170" y1="666" x2="170" y2="750" stroke="#5b7fa6" stroke-width="1.4" marker-end="url(#arw)"/>
+  <text class="flow" x="178" y="706">handeye.yaml + grasp_offsets.yaml</text>
+
+  <!-- ============ L4 应用 ============ -->
+  <rect class="band" x="40" y="720" width="700" height="120"/>
+  <text class="blabel" x="56" y="742">L4　应用</text>
+  <rect class="box box-app" x="70" y="754" width="420" height="72"/>
+  <text class="title" x="280" y="780" text-anchor="middle">grasp_planner / reach_executor</text>
+  <text class="sub"   x="280" y="802" text-anchor="middle">T_base_tag → T_base_tcp_goal → IK → 执行</text>
+
+  <!-- ============ 右栏：产物 ============ -->
+  <rect class="band" x="770" y="80" width="350" height="210"/>
+  <text class="phead" x="786" y="102">标定产物　calib/config/</text>
+  <text class="io" x="786" y="130">intrinsics.yaml</text>
+  <text class="io-sub" x="966" y="130">内参 K, D</text>
+  <text class="io" x="786" y="154">board_2x2.yaml</text>
+  <text class="io-sub" x="946" y="154">板模型（自标定）</text>
+  <text class="io" x="786" y="178">handeye.yaml</text>
+  <text class="io-sub" x="906" y="178">T_flange_cam（核心）</text>
+  <text class="io" x="786" y="202">tcp.yaml</text>
+  <text class="io-sub" x="886" y="202">法兰 → 指尖</text>
+  <text class="io" x="786" y="226">grasp_offsets.yaml</text>
+  <text class="io-sub" x="956" y="226">每类 tag → 抓取</text>
+  <text class="io-sub" x="786" y="258">全部由标定/示教生成，运行时只读</text>
+
+  <!-- ============ 右栏：接口 ============ -->
+  <rect class="band" x="770" y="310" width="350" height="270"/>
+  <text class="phead" x="786" y="332">关键话题 / 服务</text>
+  <text class="io" x="786" y="358">/camera/color/image_raw</text>
+  <text class="io-sub" x="1006" y="358">Image</text>
+  <text class="io" x="786" y="380">/camera/color/camera_info</text>
+  <text class="io-sub" x="1016" y="380">CameraInfo</text>
+  <text class="io" x="786" y="402">/tag/detections</text>
+  <text class="io-sub" x="926" y="402">TagDetectionArray</text>
+  <text class="io" x="786" y="424">/tag/board_pose</text>
+  <text class="io-sub" x="936" y="424">PoseStamped</text>
+  <text class="io" x="786" y="446">/piper/flange_pose</text>
+  <text class="io-sub" x="946" y="446">PoseStamped</text>
+  <text class="io" x="786" y="468">/piper/joint_states</text>
+  <text class="io-sub" x="946" y="468">JointState</text>
+  <text class="io-sub" x="786" y="496">srv /calib/capture_sample　/tag 采样</text>
+  <text class="io-sub" x="786" y="516">srv /calib/solve　　　　　解算</text>
+  <text class="io-sub" x="786" y="536">srv /calib/validate　　　 触碰验证</text>
+  <text class="io-sub" x="786" y="556">srv /piper/move_to_pose　运动</text>
+
+  <!-- ============ 右栏：脚本 ============ -->
+  <rect class="band" x="770" y="600" width="350" height="230"/>
+  <text class="phead" x="786" y="622">离线脚本　calib/scripts/</text>
+  <text class="io" x="786" y="648">board_selfcalib.py</text>
+  <text class="io-sub" x="956" y="648">板模型</text>
+  <text class="io" x="786" y="672">intrinsics_calib.py</text>
+  <text class="io-sub" x="956" y="672">内参</text>
+  <text class="io" x="786" y="696">handeye_solve.py</text>
+  <text class="io-sub" x="946" y="696">4 方法解算</text>
+  <text class="io" x="786" y="720">handeye_validate.py</text>
+  <text class="io-sub" x="966" y="720">触碰验证</text>
+  <text class="io" x="786" y="744">teach_grasp.py</text>
+  <text class="io-sub" x="936" y="744">每类示教</text>
+  <text class="io-sub" x="786" y="774">tools/calib_check.py　前置检查</text>
+  <text class="io-sub" x="786" y="796">calib/run_calib.sh　一键起停</text>
+
+  <!-- 脚注 -->
+  <text class="note" x="40" y="866">※ 相机独占：标定与应用模式下必须先 stop hotpotter-camera，否则 uvc_open failed: -6。</text>
+  <text class="note" x="40" y="884">※ tag 尺寸按黑框 23.4mm（0.0234m）传入，误用 30mm 会使所有距离偏大 28%。</text>
+</svg>

@@ -1,0 +1,19 @@
+# 由多 tag 融合 + 离群剔除 + SE(3) 非线性精修生成（基于 session_20261205_215010）
+parent_frame: flange
+child_frame: camera_color_optical_frame
+translation_mm: [-6.27, -93.46, 28.96]
+rotation_quat_xyzw: [0.00772, 0.007774, 0.024953, 0.999629]
+meta:
+  method: MultiTag_Park_SE3_Opt
+  samples: 16
+  source_samples: 23
+  kept_indices: [0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 19, 22]
+  target_tag_id: 2
+  fused_tags: [0, 1, 2, 3]
+  target_spread_mm: 2.67
+  target_spread_median_mm: 2.27
+  target_spread_deg: 0.95
+  loocv_pos_mm: 3.42
+  loocv_rot_deg: 1.13
+  session: session_20261205_215010
+  date: "2026-12-05T22:03:00"

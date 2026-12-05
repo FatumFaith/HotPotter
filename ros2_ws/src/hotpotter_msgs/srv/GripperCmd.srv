@@ -1,0 +1,6 @@
+# 夹爪开合指令（仅动夹爪，不含机械臂移动，遵守 R2）
+float64 width_m    # 0.0 ~ 0.08 m
+float64 effort     # 0.0 ~ 1.0（归一化力矩比例）
+---
+bool success
+string message

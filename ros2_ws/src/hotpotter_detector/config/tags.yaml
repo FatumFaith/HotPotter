@@ -1,0 +1,15 @@
+# HotPotter AprilTag 配置（单一真值）
+# 黑框边长 23.4 mm = 0.0234 m（不是整块贴纸 30 mm）
+
+tag_family: tag25h9
+tag_size_m: 0.0234
+
+# 业务标签约定（供 global_planner 与 detector 共用）
+pot_tag_id: 5
+board_ids: [0, 1, 2, 3]
+
+# 按 ID 覆盖黑框边长（单位：米）；未列出的 ID 默认使用 tag_size_m
+# 若锅上贴更大尺寸 tag，取消下面注释并填实测黑框边长：
+# tag_sizes_m:
+#   5: 0.050
+tag_sizes_m: {}
