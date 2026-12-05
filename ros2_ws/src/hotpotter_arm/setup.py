@@ -23,6 +23,7 @@ setup(
     entry_points={
         "console_scripts": [
             "arm_node = hotpotter_arm.arm_node:main",
+            "piper_x_bridge = hotpotter_arm.piper_x_bridge:main",
         ],
     },
 )

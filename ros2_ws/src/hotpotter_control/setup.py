@@ -18,11 +18,12 @@ setup(
     zip_safe=True,
     maintainer="hotpotter",
     maintainer_email="dev@example.com",
-    description="HotPotter control node: transform, motion actions, gripper, estop",
+    description="HotPotter control node (MoveIt 2): transform, motion actions, gripper, estop, RViz debug",
     license="Apache-2.0",
     entry_points={
         "console_scripts": [
             "control_node = hotpotter_control.control_node:main",
+            "arm_debug = hotpotter_control.arm_debug:main",
         ],
     },
 )

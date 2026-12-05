@@ -1,16 +1,5 @@
 #!/usr/bin/env python3
-"""HotPotter 控制与手眼坐标变换节点（遵守 R1 / R3 / R4 铁律）。
-
-服务（瞬时 / 开关 / 急停）：
-  /control/transform          hotpotter_msgs/srv/Transform     相机系 -> 基座系（按 stamp 查历史缓冲）
-  /control/gripper            hotpotter_msgs/srv/GripperCmd    夹爪开合（不含机械臂移动）
-  /control/stop               std_srvs/srv/Trigger             急停：打断当前 Action 并刹停（保持使能）
-
-动作（长时物理运动，支持 Cancel 与 Feedback）：
-  /control/move_joints        hotpotter_msgs/action/MoveJoints        关节空间运动 + 到位停稳
-  /control/go_home            hotpotter_msgs/action/GoHome            回零位
-  /control/execute_waypoints  hotpotter_msgs/action/ExecuteWaypoints  逐点笛卡尔执行 + 软限位
-"""
+"""HotPotter 控制与手眼坐标变换节点（内部接入 MoveIt 2、32cm 火锅碰撞场景与 RViz 目标标记）。"""
 
 from __future__ import annotations
 
@@ -19,34 +8,59 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import rclpy
+import tf2_ros
 import yaml
-from geometry_msgs.msg import PoseStamped
-from rclpy.action import ActionServer, CancelResponse, GoalResponse
+from action_msgs.msg import GoalStatus
+from geometry_msgs.msg import Point, Pose as RosPose, PoseStamped
+from moveit_msgs.action import ExecuteTrajectory, MoveGroup
+from moveit_msgs.msg import (
+    BoundingVolume,
+    CollisionObject,
+    Constraints,
+    JointConstraint,
+    MoveItErrorCodes,
+    OrientationConstraint,
+    PositionConstraint,
+    RobotState,
+)
+from moveit_msgs.srv import ApplyPlanningScene, GetCartesianPath
+from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
+from shape_msgs.msg import SolidPrimitive
 from std_srvs.srv import Trigger
+from visualization_msgs.msg import Marker, MarkerArray
 
 from hotpotter_msgs.action import ExecuteWaypoints, GoHome, MoveJoints
 from hotpotter_msgs.srv import GripperCmd, Transform
 
 
+ARM_JOINTS = ("joint1", "joint2", "joint3", "joint4", "joint5", "joint6")
+GRIPPER_JOINTS = ("gripper_joint1", "gripper_joint2")
+TARGET_MARKERS_TOPIC = "/hotpotter/target_markers"
+LATCHED_QOS = QoSProfile(
+    history=HistoryPolicy.KEEP_LAST, depth=1,
+    reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+)
+
+
 def _quat_to_rot(q) -> np.ndarray:
-    x, y, z, w = float(q[0]), float(q[1]), float(q[2]), float(q[3])
+    x, y, z, w = [float(v) for v in q]
     n = math.sqrt(x * x + y * y + z * z + w * w)
     x, y, z, w = x / n, y / n, z / n, w / n
-    return np.array(
-        [
-            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
-            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
-            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
-        ],
-        dtype=np.float64,
-    )
+    return np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+    ], dtype=np.float64)
 
 
 def _rot_to_quat(R: np.ndarray) -> tuple[float, float, float, float]:
@@ -70,10 +84,9 @@ def _rot_to_quat(R: np.ndarray) -> tuple[float, float, float, float]:
     return (x / n, y / n, z / n, w / n)
 
 
-def _make_T(pos, quat_xyzw) -> np.ndarray:
+def _make_T(pos, quat) -> np.ndarray:
     T = np.eye(4, dtype=np.float64)
-    T[:3, :3] = _quat_to_rot(quat_xyzw)
-    T[:3, 3] = [float(pos[0]), float(pos[1]), float(pos[2])]
+    T[:3, :3], T[:3, 3] = _quat_to_rot(quat), [float(v) for v in pos]
     return T
 
 
@@ -84,463 +97,462 @@ def _pose_to_T(pose) -> np.ndarray:
 
 def _T_to_pose_stamped(T: np.ndarray, frame_id: str, stamp) -> PoseStamped:
     msg = PoseStamped()
-    msg.header.stamp = stamp
-    msg.header.frame_id = frame_id
-    msg.pose.position.x = float(T[0, 3])
-    msg.pose.position.y = float(T[1, 3])
-    msg.pose.position.z = float(T[2, 3])
+    msg.header.stamp, msg.header.frame_id = stamp, frame_id
+    msg.pose.position.x, msg.pose.position.y, msg.pose.position.z = float(T[0, 3]), float(T[1, 3]), float(T[2, 3])
     qx, qy, qz, qw = _rot_to_quat(T[:3, :3])
-    msg.pose.orientation.x = qx
-    msg.pose.orientation.y = qy
-    msg.pose.orientation.z = qz
-    msg.pose.orientation.w = qw
+    msg.pose.orientation.x, msg.pose.orientation.y, msg.pose.orientation.z, msg.pose.orientation.w = qx, qy, qz, qw
     return msg
-
-
-def _rot_err_deg(R1: np.ndarray, R2: np.ndarray) -> float:
-    c = (float(np.trace(R1.T @ R2)) - 1.0) / 2.0
-    return math.degrees(math.acos(max(-1.0, min(1.0, c))))
 
 
 def _stamp_sec(stamp) -> float:
     return float(stamp.sec) + float(stamp.nanosec) * 1e-9
 
 
+def _default_handeye_path() -> Path:
+    for p in Path(__file__).resolve().parents:
+        cand = p / "calib" / "config" / "handeye.yaml"
+        if cand.is_file():
+            return cand
+    for base in (Path.home() / "DDC" / "HotPotter", Path.home() / "Workspace" / "HotPotter"):
+        cand = base / "calib" / "config" / "handeye.yaml"
+        if cand.is_file():
+            return cand
+    return Path.home() / "Workspace" / "HotPotter" / "calib" / "config" / "handeye.yaml"
+
+
+def build_target_markers(targets: list[tuple[str, PoseStamped]], frame_id: str, stamp, highlighted: int | None = None) -> MarkerArray:
+    arr = MarkerArray()
+    arr.markers.append(Marker(action=Marker.DELETEALL, ns="hotpotter_targets", id=0))
+    arr.markers[0].header.frame_id, arr.markers[0].header.stamp = frame_id, stamp
+    colors = ((1.0, 0.2, 0.2), (0.2, 0.9, 0.2), (0.2, 0.5, 1.0))
+    mid = 1
+    for idx, (label, ps) in enumerate(targets):
+        hl = highlighted is None or idx == highlighted
+        p, q = ps.pose.position, ps.pose.orientation
+        R = _quat_to_rot((q.x, q.y, q.z, q.w))
+
+        sp = Marker(type=Marker.SPHERE, action=Marker.ADD, ns="hotpotter_targets", id=mid, pose=ps.pose)
+        mid += 1
+        sp.header.frame_id, sp.header.stamp = frame_id, stamp
+        s = 0.025 if hl else 0.018
+        sp.scale.x = sp.scale.y = sp.scale.z = s
+        sp.color.r, sp.color.g, sp.color.b, sp.color.a = (0.1, 0.95, 0.85, 0.95) if hl else (0.9, 0.65, 0.1, 0.65)
+        arr.markers.append(sp)
+
+        for ax in range(3):
+            ar = Marker(type=Marker.ARROW, action=Marker.ADD, ns="hotpotter_targets", id=mid)
+            mid += 1
+            ar.header.frame_id, ar.header.stamp = frame_id, stamp
+            ar.points = [
+                Point(x=float(p.x), y=float(p.y), z=float(p.z)),
+                Point(x=float(p.x) + float(R[0, ax]) * 0.055, y=float(p.y) + float(R[1, ax]) * 0.055, z=float(p.z) + float(R[2, ax]) * 0.055),
+            ]
+            ar.scale.x, ar.scale.y, ar.scale.z = 0.005, 0.010, 0.012
+            ar.color.r, ar.color.g, ar.color.b, ar.color.a = (*colors[ax], 0.95 if hl else 0.55)
+            arr.markers.append(ar)
+
+        tx = Marker(type=Marker.TEXT_VIEW_FACING, action=Marker.ADD, ns="hotpotter_targets", id=mid, text=label)
+        mid += 1
+        tx.header.frame_id, tx.header.stamp = frame_id, stamp
+        tx.pose.position.x, tx.pose.position.y, tx.pose.position.z, tx.pose.orientation.w = float(p.x), float(p.y), float(p.z) + 0.038, 1.0
+        tx.scale.z = 0.024
+        tx.color.r = tx.color.g = tx.color.b = tx.color.a = 0.95
+        arr.markers.append(tx)
+    return arr
+
+
+def _make_pot_and_table(frame_id: str, base_height: float, pot_xy: list[float]) -> list[CollisionObject]:
+    table = CollisionObject(id="hotpotos_table", operation=CollisionObject.ADD)
+    table.header.frame_id = frame_id
+    tp = RosPose()
+    tp.position.x, tp.position.y, tp.position.z, tp.orientation.w = 0.30, 0.0, -base_height - 0.02, 1.0
+    table.primitives.append(SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[1.20, 1.20, 0.04]))
+    table.primitive_poses.append(tp)
+
+    cx, cy = float(pot_xy[0]), float(pot_xy[1])
+    r, h, depth, wall, segs = 0.16, 0.13, 0.10, 0.003, 32
+    bottom = h - depth
+    pot = CollisionObject(id="hotpotos_pot", operation=CollisionObject.ADD)
+    pot.header.frame_id = frame_id
+
+    def add(kind, dims, x, y, z, yaw=0.0):
+        p = RosPose()
+        p.position.x, p.position.y, p.position.z = x, y, z - base_height
+        p.orientation.z, p.orientation.w = math.sin(yaw / 2.0), math.cos(yaw / 2.0)
+        pot.primitives.append(SolidPrimitive(type=kind, dimensions=dims))
+        pot.primitive_poses.append(p)
+
+    add(SolidPrimitive.CYLINDER, [bottom, r], cx, cy, bottom / 2.0)
+    ha = math.pi / segs
+    wc, sl = r * math.cos(ha) - wall / 2.0, 2.0 * r * math.sin(ha)
+    for i in range(segs):
+        yaw = 2.0 * math.pi * i / segs
+        add(SolidPrimitive.BOX, [wall, sl, depth], cx + wc * math.cos(yaw), cy + wc * math.sin(yaw), bottom + depth / 2.0, yaw)
+    return [table, pot]
+
+
 class ControlNode(Node):
     def __init__(self) -> None:
         super().__init__("control_node")
-
-        default_he = str(Path.home() / "Workspace" / "HotPotter" / "calib" / "config" / "handeye.yaml")
-        self.declare_parameter("handeye_yaml", default_he)
+        self.declare_parameter("handeye_yaml", str(_default_handeye_path()))
         self.declare_parameter("base_frame", "base_link")
-        self.declare_parameter("joint_buffer_s", 35.0)
-        self.declare_parameter("max_stamp_gap_s", 0.5)
+        self.declare_parameter("flange_frame", "flange_link")
+        self.declare_parameter("ee_link", "tcp_link")
         self.declare_parameter("max_speed_ratio", 0.5)
-        self.declare_parameter("default_speed_ratio", 0.3)
-        self.declare_parameter("default_settle_s", 0.8)
-        self.declare_parameter("arrive_tol_mm", 3.0)
-        self.declare_parameter("arrive_tol_deg", 1.5)
-        self.declare_parameter("joint_tol_deg", 1.5)
+        self.declare_parameter("default_speed_ratio", 0.25)
         self.declare_parameter("home_joints_rad", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-        self.declare_parameter("tcp_offset_xyz_m", [0.0, 0.0, 0.0])
         self.declare_parameter("min_z_m", 0.02)
         self.declare_parameter("max_radius_m", 0.62)
         self.declare_parameter("gripper_max_width_m", 0.08)
-        self.declare_parameter("gripper_default_effort", 0.6)
-        self.declare_parameter("gripper_wait_s", 0.8)
+        self.declare_parameter("plan_only", False)
+        self.declare_parameter("load_scene", True)
+        self.declare_parameter("base_height_m", 0.18)
+        self.declare_parameter("pot_xy", [0.36, 0.12])
 
         self.handeye_path = Path(str(self.get_parameter("handeye_yaml").value))
         self.base_frame = str(self.get_parameter("base_frame").value)
-        self.joint_buffer_s = float(self.get_parameter("joint_buffer_s").value)
-        self.max_stamp_gap_s = float(self.get_parameter("max_stamp_gap_s").value)
-        self.max_speed_ratio = min(max(float(self.get_parameter("max_speed_ratio").value), 0.05), 0.5)
-        self.default_speed_ratio = min(float(self.get_parameter("default_speed_ratio").value), self.max_speed_ratio)
-        self.default_settle_s = float(self.get_parameter("default_settle_s").value)
-        self.arrive_tol_mm = float(self.get_parameter("arrive_tol_mm").value)
-        self.arrive_tol_deg = float(self.get_parameter("arrive_tol_deg").value)
-        self.joint_tol_deg = float(self.get_parameter("joint_tol_deg").value)
-        self.home_joints_rad = [float(v) for v in self.get_parameter("home_joints_rad").value]
-        tcp_xyz = [float(v) for v in self.get_parameter("tcp_offset_xyz_m").value]
-        self.T_flange_tcp = _make_T(tcp_xyz, (0.0, 0.0, 0.0, 1.0))
-        self.T_tcp_flange = np.linalg.inv(self.T_flange_tcp)
+        self.flange_frame = str(self.get_parameter("flange_frame").value)
+        self.ee_link = str(self.get_parameter("ee_link").value)
+        self.max_speed = min(max(float(self.get_parameter("max_speed_ratio").value), 0.05), 0.5)
+        self.default_speed = min(float(self.get_parameter("default_speed_ratio").value), self.max_speed)
+        self.home_joints = [float(v) for v in self.get_parameter("home_joints_rad").value]
         self.min_z_m = float(self.get_parameter("min_z_m").value)
         self.max_radius_m = float(self.get_parameter("max_radius_m").value)
-        self.gripper_max_width_m = float(self.get_parameter("gripper_max_width_m").value)
-        self.gripper_default_effort = float(self.get_parameter("gripper_default_effort").value)
-        self.gripper_wait_s = float(self.get_parameter("gripper_wait_s").value)
-
+        self.gripper_max_w = float(self.get_parameter("gripper_max_width_m").value)
+        self.plan_only = bool(self.get_parameter("plan_only").value)
         self.T_flange_cam = self._load_handeye(self.handeye_path)
 
         self._lock = threading.Lock()
         self._motion_lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._active_goal: Any = None
         self._flange_buf: deque[tuple[float, np.ndarray]] = deque(maxlen=4000)
-        self._latest_flange: tuple[float, np.ndarray] | None = None
-        self._latest_joints: tuple[float, list[float]] | None = None
+        self._latest_joints: list[float] | None = None
 
-        group = ReentrantCallbackGroup()
-        self.create_subscription(PoseStamped, "/arm/flange_pose", self._on_flange, 20, callback_group=group)
-        self.create_subscription(JointState, "/arm/joint_states", self._on_joints, 20, callback_group=group)
+        cb = ReentrantCallbackGroup()
+        self.create_subscription(PoseStamped, "/arm/flange_pose", self._on_flange, 20, callback_group=cb)
+        self.create_subscription(JointState, "/joint_states", self._on_joints, 20, callback_group=cb)
+        self.create_subscription(JointState, "/arm/joint_states", self._on_joints, 20, callback_group=cb)
 
-        self.cmd_joints_pub = self.create_publisher(JointState, "/arm/cmd_joints", 10)
-        self.cmd_pose_pub = self.create_publisher(PoseStamped, "/arm/cmd_end_pose", 10)
-        self.arm_gripper_cli = self.create_client(GripperCmd, "/arm/cmd_gripper", callback_group=group)
-        self.arm_stop_cli = self.create_client(Trigger, "/arm/stop", callback_group=group)
+        self._tf_buf = tf2_ros.Buffer()
+        self._tf_listener = tf2_ros.TransformListener(self._tf_buf, self)
+        self._marker_pub = self.create_publisher(MarkerArray, TARGET_MARKERS_TOPIC, LATCHED_QOS)
 
-        # Services
-        self.create_service(Transform, "/control/transform", self._on_transform, callback_group=group)
-        self.create_service(GripperCmd, "/control/gripper", self._on_gripper, callback_group=group)
-        self.create_service(Trigger, "/control/stop", self._on_stop, callback_group=group)
+        self._move_ac = ActionClient(self, MoveGroup, "/move_action", callback_group=cb)
+        self._exec_ac = ActionClient(self, ExecuteTrajectory, "/execute_trajectory", callback_group=cb)
+        self._cart_cli = self.create_client(GetCartesianPath, "/compute_cartesian_path", callback_group=cb)
+        self._scene_cli = self.create_client(ApplyPlanningScene, "/apply_planning_scene", callback_group=cb)
+        self._estop_cli = self.create_client(Trigger, "/arm/emergency_stop", callback_group=cb)
 
-        # Actions
-        self._move_joints_as = ActionServer(
-            self, MoveJoints, "/control/move_joints",
-            execute_callback=self._exec_move_joints,
-            goal_callback=self._on_goal,
-            cancel_callback=self._on_cancel,
-            callback_group=group,
-        )
-        self._go_home_as = ActionServer(
-            self, GoHome, "/control/go_home",
-            execute_callback=self._exec_go_home,
-            goal_callback=self._on_goal,
-            cancel_callback=self._on_cancel,
-            callback_group=group,
-        )
-        self._waypoints_as = ActionServer(
-            self, ExecuteWaypoints, "/control/execute_waypoints",
-            execute_callback=self._exec_waypoints,
-            goal_callback=self._on_goal,
-            cancel_callback=self._on_cancel,
-            callback_group=group,
-        )
+        self.create_service(Transform, "/control/transform", self._on_transform, callback_group=cb)
+        self.create_service(GripperCmd, "/control/gripper", self._on_gripper, callback_group=cb)
+        self.create_service(Trigger, "/control/stop", self._on_stop, callback_group=cb)
+        for cls, name, fn in (
+            (MoveJoints, "/control/move_joints", self._exec_move_joints),
+            (GoHome, "/control/go_home", self._exec_go_home),
+            (ExecuteWaypoints, "/control/execute_waypoints", self._exec_waypoints),
+        ):
+            ActionServer(
+                self, cls, name, execute_callback=fn,
+                goal_callback=lambda _: GoalResponse.REJECT if self._motion_lock.locked() else GoalResponse.ACCEPT,
+                cancel_callback=self._on_cancel, callback_group=cb,
+            )
 
-        self.get_logger().info(
-            f"control_node 就绪：handeye={self.handeye_path}，"
-            f"max_speed={self.max_speed_ratio}，min_z={self.min_z_m*1000:.0f}mm，buf={self.joint_buffer_s:.0f}s"
-        )
+        if bool(self.get_parameter("load_scene").value):
+            bh = float(self.get_parameter("base_height_m").value)
+            pxy = list(self.get_parameter("pot_xy").value)
+            threading.Thread(target=self._init_scene, args=(bh, pxy), daemon=True).start()
 
-    # ------------------------------------------------------------------
+        self.get_logger().info(f"control_node (MoveIt 2) 就绪：ee_link={self.ee_link}, min_z={self.min_z_m*1000:.0f}mm")
+
+    def _init_scene(self, base_height: float, pot_xy: list[float]) -> None:
+        if not self._scene_cli.wait_for_service(timeout_sec=120.0):
+            self.get_logger().warn("未找到 /apply_planning_scene，跳过场景加载")
+            return
+        req = ApplyPlanningScene.Request()
+        req.scene.is_diff = req.scene.robot_state.is_diff = True
+        req.scene.world.collision_objects = _make_pot_and_table(self.base_frame, base_height, pot_xy)
+        fut = self._scene_cli.call_async(req)
+        deadline = time.monotonic() + 10.0
+        while not fut.done() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if fut.done() and fut.result() and fut.result().success:
+            self.get_logger().info("规划场景已加载：hotpotos_table, hotpotos_pot")
+
     def _load_handeye(self, path: Path) -> np.ndarray | None:
         if not path.is_file():
-            self.get_logger().warn(f"handeye.yaml 不存在：{path}（/control/transform 将报错）")
             return None
         cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
-        t_mm = cfg["translation_mm"]
-        q = cfg["rotation_quat_xyzw"]
-        T = _make_T((t_mm[0] * 1e-3, t_mm[1] * 1e-3, t_mm[2] * 1e-3), q)
-        self.get_logger().info(f"已加载 handeye.yaml：xyz_mm={t_mm}, quat={q}")
-        return T
+        t = cfg["translation_mm"]
+        return _make_T((t[0] * 1e-3, t[1] * 1e-3, t[2] * 1e-3), cfg["rotation_quat_xyzw"])
 
-    def _clamp_speed(self, ratio: float) -> float:
-        if not math.isfinite(ratio) or ratio <= 0.0:
-            return self.default_speed_ratio
-        return min(max(float(ratio), 0.05), self.max_speed_ratio)
+    def _clamp_spd(self, r: float) -> float:
+        return self.default_speed if (not math.isfinite(r) or r <= 0) else min(max(float(r), 0.05), self.max_speed)
 
     def _on_flange(self, msg: PoseStamped) -> None:
-        stamp = _stamp_sec(msg.header.stamp)
-        T = _pose_to_T(msg.pose)
+        t = _stamp_sec(msg.header.stamp)
         with self._lock:
-            self._latest_flange = (stamp, T)
-            self._flange_buf.append((stamp, T))
-            cutoff = stamp - self.joint_buffer_s
-            while len(self._flange_buf) > 2 and self._flange_buf[0][0] < cutoff:
+            self._flange_buf.append((t, _pose_to_T(msg.pose)))
+            while len(self._flange_buf) > 2 and self._flange_buf[0][0] < t - 35.0:
                 self._flange_buf.popleft()
 
     def _on_joints(self, msg: JointState) -> None:
         if len(msg.position) < 6:
             return
-        stamp = _stamp_sec(msg.header.stamp)
+        vals = [float(msg.position[msg.name.index(j)]) for j in ARM_JOINTS] if all(j in msg.name for j in ARM_JOINTS) else [float(v) for v in msg.position[:6]]
         with self._lock:
-            self._latest_joints = (stamp, [float(v) for v in msg.position[:6]])
+            self._latest_joints = vals
 
-    def _lookup_flange(self, target_stamp: float) -> tuple[np.ndarray | None, str]:
+    def _lookup_flange(self, stamp: float) -> tuple[np.ndarray | None, str]:
         with self._lock:
             buf = list(self._flange_buf)
-        if not buf:
-            return None, "法兰位姿缓冲为空（arm_node 未运行？）"
-        nearest = min(buf, key=lambda item: abs(item[0] - target_stamp))
-        gap = abs(nearest[0] - target_stamp)
-        if gap > self.max_stamp_gap_s:
-            return None, (
-                f"缓冲中无匹配法兰位姿：目标 {target_stamp:.3f}，"
-                f"最近 {nearest[0]:.3f}（差 {gap*1000:.0f} ms > {self.max_stamp_gap_s*1000:.0f} ms）"
-            )
-        return nearest[1], ""
+        if buf:
+            nearest = min(buf, key=lambda it: abs(it[0] - stamp))
+            if abs(nearest[0] - stamp) <= 0.5:
+                return nearest[1], ""
+            return None, f"法兰位姿时间差过大（{abs(nearest[0] - stamp)*1000:.0f}ms）"
+        req_t = rclpy.time.Time(seconds=int(stamp), nanoseconds=int((stamp - int(stamp)) * 1e9))
+        for cand in (self.flange_frame, "flange"):
+            if self._tf_buf.can_transform(self.base_frame, cand, req_t, timeout=Duration(seconds=0.2)):
+                tf = self._tf_buf.lookup_transform(self.base_frame, cand, req_t)
+                t, q = tf.transform.translation, tf.transform.rotation
+                return _make_T((t.x, t.y, t.z), (q.x, q.y, q.z, q.w)), ""
+            if self._tf_buf.can_transform(self.base_frame, cand, rclpy.time.Time()):
+                tf = self._tf_buf.lookup_transform(self.base_frame, cand, rclpy.time.Time())
+                if abs(_stamp_sec(tf.header.stamp) - stamp) <= 0.5:
+                    t, q = tf.transform.translation, tf.transform.rotation
+                    return _make_T((t.x, t.y, t.z), (q.x, q.y, q.z, q.w)), ""
+        return None, "无可用法兰位姿或 TF"
 
-    def _transform_cam_to_base(self, pose_cam: PoseStamped) -> tuple[PoseStamped | None, str]:
+    def _cam_to_base(self, ps: PoseStamped) -> tuple[PoseStamped | None, str]:
         if self.T_flange_cam is None:
-            return None, f"未加载 handeye.yaml（{self.handeye_path}）"
-        stamp = _stamp_sec(pose_cam.header.stamp)
-        if stamp <= 0.0:
-            return None, "R3 拒绝：camera 位姿缺少有效 header.stamp"
-        T_base_flange, err = self._lookup_flange(stamp)
-        if T_base_flange is None:
+            return None, f"未加载 {self.handeye_path}"
+        st = _stamp_sec(ps.header.stamp)
+        if st <= 0.0:
+            return None, "R3 拒绝：缺少有效 header.stamp"
+        T_bf, err = self._lookup_flange(st)
+        if T_bf is None:
             return None, err
-        T_cam_tag = _pose_to_T(pose_cam.pose)
-        T_base_tag = T_base_flange @ self.T_flange_cam @ T_cam_tag
-        return _T_to_pose_stamped(T_base_tag, self.base_frame, pose_cam.header.stamp), ""
+        return _T_to_pose_stamped(T_bf @ self.T_flange_cam @ _pose_to_T(ps.pose), self.base_frame, ps.header.stamp), ""
 
-    def _trigger_arm_stop(self) -> tuple[bool, str]:
-        if not self.arm_stop_cli.service_is_ready():
-            return False, "/arm/stop 服务未就绪"
-        fut = self.arm_stop_cli.call_async(Trigger.Request())
-        deadline = time.monotonic() + 2.0
-        while not fut.done() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        if not fut.done():
-            return False, "/arm/stop 调用超时"
-        res = fut.result()
-        return bool(res.success), str(res.message)
+    def _hw_stop(self) -> None:
+        with self._lock:
+            h = self._active_goal
+        if h is not None:
+            try:
+                h.cancel_goal_async()
+            except Exception:
+                pass
+        if self._estop_cli.service_is_ready():
+            self._estop_cli.call_async(Trigger.Request())
 
-    # ------------------------------------------------------------------
-    # Services
-    # ------------------------------------------------------------------
-    def _on_transform(self, request: Transform.Request, response: Transform.Response):
-        pose_out, err = self._transform_cam_to_base(request.pose_in)
-        if pose_out is None:
-            response.success = False
-            response.message = err
-            return response
-        response.success = True
-        response.pose_out = pose_out
-        response.message = "ok"
-        return response
+    def _run_moveit(self, ac: ActionClient, goal: Any, timeout_s: float, label: str, gh=None, fb_cb=None) -> tuple[bool, bool, str]:
+        if not ac.wait_for_server(timeout_sec=min(timeout_s, 3.0)):
+            return False, False, f"{label} 未就绪"
+        t0 = time.monotonic()
+        sf = ac.send_goal_async(goal)
+        while not sf.done():
+            if time.monotonic() - t0 > 5.0:
+                return False, False, f"{label} 发送超时"
+            time.sleep(0.02)
+        h = sf.result()
+        if not h or not h.accepted:
+            return False, False, f"{label} 被 MoveIt 拒绝"
+        with self._lock:
+            self._active_goal = h
+        rf = h.get_result_async()
+        try:
+            while not rf.done():
+                if self._stop_event.is_set() or (gh and gh.is_cancel_requested):
+                    h.cancel_goal_async()
+                    self._hw_stop()
+                    return False, True, "已取消/急停"
+                if time.monotonic() - t0 > timeout_s:
+                    h.cancel_goal_async()
+                    self._hw_stop()
+                    return False, False, f"{label} 超时"
+                if fb_cb:
+                    fb_cb(time.monotonic() - t0)
+                time.sleep(0.05)
+            w = rf.result()
+            code = int(w.result.error_code.val)
+            if w.status == GoalStatus.STATUS_CANCELED:
+                return False, True, "已取消"
+            if w.status != GoalStatus.STATUS_SUCCEEDED or code != MoveItErrorCodes.SUCCESS:
+                return False, False, f"{label} 失败（code={code}）"
+            return True, False, "ok"
+        finally:
+            with self._lock:
+                if self._active_goal is h:
+                    self._active_goal = None
 
-    def _on_gripper(self, request: GripperCmd.Request, response: GripperCmd.Response):
-        if not self.arm_gripper_cli.service_is_ready():
-            response.success = False
-            response.message = "/arm/cmd_gripper 服务未就绪"
-            return response
-        req = GripperCmd.Request()
-        req.width_m = min(max(float(request.width_m), 0.0), self.gripper_max_width_m)
-        req.effort = float(request.effort) if request.effort > 0 else self.gripper_default_effort
-        fut = self.arm_gripper_cli.call_async(req)
-        deadline = time.monotonic() + 3.0
-        while not fut.done() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        if not fut.done():
-            response.success = False
-            response.message = "夹爪服务超时"
-            return response
-        res = fut.result()
-        if res.success and self.gripper_wait_s > 0:
-            time.sleep(self.gripper_wait_s)
-        response.success = res.success
-        response.message = res.message
-        return response
+    def _mg_goal(self, group: str, constraints: Constraints, spd: float) -> MoveGroup.Goal:
+        g = MoveGroup.Goal()
+        g.request.group_name, g.request.num_planning_attempts, g.request.allowed_planning_time = group, 5, 5.0
+        g.request.max_velocity_scaling_factor = g.request.max_acceleration_scaling_factor = spd
+        g.request.goal_constraints = [constraints]
+        g.planning_options.plan_only = self.plan_only
+        return g
 
-    def _on_stop(self, _request: Trigger.Request, response: Trigger.Response):
+    # ---- Services ----
+    def _on_transform(self, req: Transform.Request, res: Transform.Response):
+        p, err = self._cam_to_base(req.pose_in)
+        res.success, res.message = (p is not None), ("ok" if p else err)
+        if p:
+            res.pose_out = p
+        return res
+
+    def _on_gripper(self, req: GripperCmd.Request, res: GripperCmd.Response):
+        w = min(max(float(req.width_m), 0.0), self.gripper_max_w)
+        c = Constraints()
+        for n, v in zip(GRIPPER_JOINTS, (w / 2.0, -w / 2.0)):
+            c.joint_constraints.append(JointConstraint(joint_name=n, position=v, tolerance_above=0.002, tolerance_below=0.002, weight=1.0))
+        self._stop_event.clear()
+        ok, _, msg = self._run_moveit(self._move_ac, self._mg_goal("gripper", c, 0.5), 10.0, "gripper")
+        res.success, res.message = ok, f"夹爪 {w*1000:.1f}mm: {msg}"
+        return res
+
+    def _on_stop(self, _req: Trigger.Request, res: Trigger.Response):
         self._stop_event.set()
-        ok, msg = self._trigger_arm_stop()
-        response.success = ok
-        response.message = f"急停已触发：{msg}"
-        self.get_logger().warn(response.message)
-        return response
+        self._hw_stop()
+        res.success, res.message = True, "急停已触发"
+        return res
 
-    # ------------------------------------------------------------------
-    # Action Callbacks
-    # ------------------------------------------------------------------
-    def _on_goal(self, _goal_request):
-        if self._motion_lock.locked():
-            return GoalResponse.REJECT
-        return GoalResponse.ACCEPT
-
-    def _on_cancel(self, _goal_handle):
+    def _on_cancel(self, _gh):
         self._stop_event.set()
+        self._hw_stop()
         return CancelResponse.ACCEPT
 
-    def _run_joint_motion(
-        self, target_rad: list[float], speed_ratio: float, settle_sec: float,
-        goal_handle, feedback_cls,
-    ) -> tuple[bool, bool, str]:
-        """返回 (succeeded, canceled, message)。"""
-        spd = self._clamp_speed(speed_ratio)
-        settle = settle_sec if settle_sec > 0 else self.default_settle_s
+    # ---- Actions ----
+    def _run_joints(self, target: list[float], spd_r: float, gh, fb_cls) -> tuple[bool, bool, str]:
         self._stop_event.clear()
+        c = Constraints()
+        for n, v in zip(ARM_JOINTS, target[:6]):
+            c.joint_constraints.append(JointConstraint(joint_name=n, position=float(v), tolerance_above=0.01, tolerance_below=0.01, weight=1.0))
 
-        msg = JointState()
-        msg.header.stamp = self.get_clock().now().to_msg()
-        msg.position = [float(v) for v in target_rad[:6]]
-        msg.effort = [spd]
-        self.cmd_joints_pub.publish(msg)
-
-        t0 = time.monotonic()
-        max_wait = 25.0
-        arrived_at: float | None = None
-
-        while True:
-            if goal_handle.is_cancel_requested or self._stop_event.is_set():
-                self._trigger_arm_stop()
-                return False, True, "运动已被取消/急停"
-
-            elapsed = time.monotonic() - t0
-            if elapsed > max_wait:
-                self._trigger_arm_stop()
-                return False, False, f"关节运动超时（>{max_wait:.0f}s）"
-
+        def fb(elapsed: float):
             with self._lock:
                 cur = self._latest_joints
-            if cur is None:
-                time.sleep(0.05)
-                continue
+            err = max(abs(math.degrees(cur[i] - target[i])) for i in range(6)) if cur else 0.0
+            gh.publish_feedback(fb_cls(max_joint_err_deg=float(err), elapsed_sec=float(elapsed)))
 
-            max_err_deg = max(
-                abs(math.degrees(cur[1][i] - target_rad[i])) for i in range(6)
-            )
-            fb = feedback_cls()
-            fb.max_joint_err_deg = float(max_err_deg)
-            fb.elapsed_sec = float(elapsed)
-            goal_handle.publish_feedback(fb)
+        return self._run_moveit(self._move_ac, self._mg_goal("arm", c, self._clamp_spd(spd_r)), 25.0, "move_joints", gh, fb)
 
-            if max_err_deg <= self.joint_tol_deg:
-                if arrived_at is None:
-                    arrived_at = time.monotonic()
-                if time.monotonic() - arrived_at >= settle:
-                    return True, False, f"到位并停稳（误差 {max_err_deg:.2f}°）"
-            else:
-                arrived_at = None
-                # 周期性重发指令防丢包
-                if int(elapsed * 10) % 5 == 0:
-                    msg.header.stamp = self.get_clock().now().to_msg()
-                    self.cmd_joints_pub.publish(msg)
-
-            time.sleep(0.05)
-
-    def _exec_move_joints(self, goal_handle):
+    def _exec_move_joints(self, gh):
         res = MoveJoints.Result()
         with self._motion_lock:
-            req = goal_handle.request
-            ok, canceled, msg = self._run_joint_motion(
-                list(req.joints_rad), req.speed_ratio, req.settle_sec,
-                goal_handle, MoveJoints.Feedback,
-            )
-        res.success = ok
-        res.message = msg
-        if canceled:
-            goal_handle.canceled()
-        elif ok:
-            goal_handle.succeed()
-        else:
-            goal_handle.abort()
+            ok, canceled, msg = self._run_joints(list(gh.request.joints_rad), gh.request.speed_ratio, gh, MoveJoints.Feedback)
+        res.success, res.message = ok, msg
+        (gh.canceled if canceled else (gh.succeed if ok else gh.abort))()
         return res
 
-    def _exec_go_home(self, goal_handle):
+    def _exec_go_home(self, gh):
         res = GoHome.Result()
         with self._motion_lock:
-            req = goal_handle.request
-            ok, canceled, msg = self._run_joint_motion(
-                self.home_joints_rad, req.speed_ratio, 0.3,
-                goal_handle, GoHome.Feedback,
-            )
-        res.success = ok
-        res.message = msg
-        if canceled:
-            goal_handle.canceled()
-        elif ok:
-            goal_handle.succeed()
-        else:
-            goal_handle.abort()
+            ok, canceled, msg = self._run_joints(self.home_joints, gh.request.speed_ratio, gh, GoHome.Feedback)
+        res.success, res.message = ok, msg
+        (gh.canceled if canceled else (gh.succeed if ok else gh.abort))()
         return res
 
-    def _exec_waypoints(self, goal_handle):
+    def _exec_waypoints(self, gh):
         res = ExecuteWaypoints.Result()
         with self._motion_lock:
-            req = goal_handle.request
+            req = gh.request
             if not req.waypoints:
-                res.success = False
-                res.message = "途径点列表为空"
-                goal_handle.abort()
+                res.success, res.message = False, "途径点为空"
+                gh.abort()
                 return res
-
             frame = (req.frame or "base").strip().lower()
             resolved: list[PoseStamped] = []
             for wp in req.waypoints:
                 if frame == "camera":
                     if _stamp_sec(wp.header.stamp) <= 0.0:
                         wp.header.stamp = req.header.stamp
-                    p_base, err = self._transform_cam_to_base(wp)
-                    if p_base is None:
-                        res.success = False
-                        res.message = f"途径点转换失败：{err}"
-                        goal_handle.abort()
+                    p, err = self._cam_to_base(wp)
+                    if p is None:
+                        res.success, res.message = False, f"转换失败：{err}"
+                        gh.abort()
                         return res
-                    resolved.append(p_base)
-                elif frame == "base":
-                    p_base = PoseStamped()
-                    p_base.header = wp.header
-                    p_base.header.frame_id = self.base_frame
-                    p_base.pose = wp.pose
-                    resolved.append(p_base)
+                    resolved.append(p)
                 else:
-                    res.success = False
-                    res.message = f"不支持的 frame={req.frame}"
-                    goal_handle.abort()
-                    return res
+                    p = PoseStamped(header=wp.header, pose=wp.pose)
+                    p.header.frame_id = self.base_frame
+                    resolved.append(p)
 
-            # 安全软限位检查（全部通过才开始动）
-            for idx, p in enumerate(resolved):
+            for i, p in enumerate(resolved):
                 x, y, z = p.pose.position.x, p.pose.position.y, p.pose.position.z
-                r = math.sqrt(x * x + y * y + z * z)
-                if z < self.min_z_m:
-                    res.success = False
-                    res.message = f"途径点 #{idx} Z={z*1000:.1f}mm 低于软限位 {self.min_z_m*1000:.1f}mm"
-                    goal_handle.abort()
-                    return res
-                if r > self.max_radius_m:
-                    res.success = False
-                    res.message = f"途径点 #{idx} 距基座 {r*1000:.1f}mm 超出工作空间 {self.max_radius_m*1000:.1f}mm"
-                    goal_handle.abort()
+                if z < self.min_z_m or math.sqrt(x * x + y * y + z * z) > self.max_radius_m:
+                    res.success, res.message = False, f"途径点 #{i} 越出安全限位（z={z:.3f}m）"
+                    gh.abort()
                     return res
 
             res.resolved_base = resolved
-            spd = self._clamp_speed(req.speed_ratio)
+            self._marker_pub.publish(build_target_markers([(f"wp_{i}", p) for i, p in enumerate(resolved)], self.base_frame, self.get_clock().now().to_msg()))
+            spd = self._clamp_spd(req.speed_ratio)
             self._stop_event.clear()
 
-            total = len(resolved)
-            for idx, wp in enumerate(resolved):
-                # TCP -> 法兰目标位姿
-                T_base_tcp = _pose_to_T(wp.pose)
-                T_base_flange_goal = T_base_tcp @ self.T_tcp_flange
-                cmd = _T_to_pose_stamped(
-                    T_base_flange_goal, f"speed:{spd:.3f}", self.get_clock().now().to_msg()
+            # 1. 优先笛卡尔直线规划
+            if self._cart_cli.wait_for_service(timeout_sec=2.0):
+                cr = GetCartesianPath.Request(
+                    group_name="arm", link_name=self.ee_link, max_step=0.01,
+                    jump_threshold=0.0, avoid_collisions=True,
+                    start_state=RobotState(is_diff=True), waypoints=[p.pose for p in resolved],
                 )
-                self.cmd_pose_pub.publish(cmd)
-
-                t0 = time.monotonic()
-                max_wait = 20.0
-                while True:
-                    if goal_handle.is_cancel_requested or self._stop_event.is_set():
-                        self._trigger_arm_stop()
-                        res.success = False
-                        res.message = f"途径点 #{idx}/{total} 被取消/急停"
-                        goal_handle.canceled()
+                cr.header.frame_id, cr.header.stamp = self.base_frame, self.get_clock().now().to_msg()
+                fut = self._cart_cli.call_async(cr)
+                dl = time.monotonic() + 10.0
+                while not fut.done() and time.monotonic() < dl:
+                    time.sleep(0.02)
+                if fut.done() and fut.result():
+                    r = fut.result()
+                    if int(r.error_code.val) == MoveItErrorCodes.SUCCESS and r.fraction >= 0.95 and r.solution.joint_trajectory.points:
+                        if self.plan_only:
+                            res.success, res.message = True, "笛卡尔规划成功（plan_only）"
+                            gh.succeed()
+                            return res
+                        for pt in r.solution.joint_trajectory.points:
+                            t = (pt.time_from_start.sec + pt.time_from_start.nanosec * 1e-9) / spd
+                            pt.time_from_start.sec, pt.time_from_start.nanosec = int(t), int((t - int(t)) * 1e9)
+                            pt.velocities = [v * spd for v in pt.velocities]
+                            pt.accelerations = [a * spd * spd for a in pt.accelerations]
+                        ok, canceled, msg = self._run_moveit(self._exec_ac, ExecuteTrajectory.Goal(trajectory=r.solution), 30.0, "cartesian", gh)
+                        res.success, res.message = ok, f"笛卡尔执行完成（{len(resolved)} 点）" if ok else msg
+                        (gh.canceled if canceled else (gh.succeed if ok else gh.abort))()
                         return res
 
-                    elapsed = time.monotonic() - t0
-                    if elapsed > max_wait:
-                        self._trigger_arm_stop()
-                        res.success = False
-                        res.message = f"途径点 #{idx}/{total} 运动超时"
-                        goal_handle.abort()
-                        return res
+            # 2. 回退 OMPL 逐点避障规划
+            for i, ps in enumerate(resolved):
+                c = Constraints()
+                pc = PositionConstraint(link_name=self.ee_link, weight=1.0)
+                pc.header.frame_id = self.base_frame
+                pc.constraint_region = BoundingVolume(primitives=[SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[0.005])], primitive_poses=[ps.pose])
+                oc = OrientationConstraint(link_name=self.ee_link, orientation=ps.pose.orientation, absolute_x_axis_tolerance=0.03, absolute_y_axis_tolerance=0.03, absolute_z_axis_tolerance=0.03, weight=1.0)
+                oc.header.frame_id = self.base_frame
+                c.position_constraints.append(pc)
+                c.orientation_constraints.append(oc)
+                gh.publish_feedback(ExecuteWaypoints.Feedback(current_index=i, total=len(resolved), dist_mm=0.0))
+                ok, canceled, msg = self._run_moveit(self._move_ac, self._mg_goal("arm", c, spd), 25.0, f"wp#{i}", gh)
+                if not ok:
+                    res.success, res.message = False, msg
+                    (gh.canceled if canceled else gh.abort)()
+                    return res
 
-                    with self._lock:
-                        cur = self._latest_flange
-                    if cur is None:
-                        time.sleep(0.05)
-                        continue
-
-                    dist_mm = float(np.linalg.norm(cur[1][:3, 3] - T_base_flange_goal[:3, 3]) * 1000.0)
-                    rot_deg = _rot_err_deg(cur[1][:3, :3], T_base_flange_goal[:3, :3])
-
-                    fb = ExecuteWaypoints.Feedback()
-                    fb.current_index = idx
-                    fb.total = total
-                    fb.dist_mm = dist_mm
-                    goal_handle.publish_feedback(fb)
-
-                    if dist_mm <= self.arrive_tol_mm and rot_deg <= self.arrive_tol_deg:
-                        break
-                    time.sleep(0.05)
-
-            res.success = True
-            res.message = f"全部 {total} 个途径点执行完成"
-            goal_handle.succeed()
+            res.success, res.message = True, f"OMPL 执行完成（{len(resolved)} 点）"
+            gh.succeed()
             return res
 
 
 def main(args=None) -> None:
     rclpy.init(args=args)
     node = ControlNode()
-    executor = MultiThreadedExecutor(num_threads=4)
-    executor.add_node(node)
+    ex = MultiThreadedExecutor(num_threads=4)
+    ex.add_node(node)
     try:
-        executor.spin()
+        ex.spin()
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
-        executor.shutdown()
+        ex.shutdown()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
