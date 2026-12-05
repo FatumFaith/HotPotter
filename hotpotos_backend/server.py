@@ -1654,19 +1654,29 @@ class HotpotOSBackend(Node):
                     parsed[1][0][2] = grasp_h
 
                 # 2) MOVE_TO_POT (3点: lift_food, above_pot, release)：
-                #    - wp#1: 食材抬升 lift_z
-                #    - wp#2: 锅目标正上方 +pot_above_z（默认 90mm）
-                #    - wp#3: 垂直向下平移 pot_above_z 到达锅目标 release + place_z
+                #    - wp#1: 从当前抓取高度仅抬升 lift_z（默认 40mm；若 lift_z<=0 则跳过，防近距拉太高超限）
+                #    - wp#2: 直接点到点去锅目标正上方 +pot_above_z（默认 90mm）
+                #    - wp#3: 垂直下放到锅目标 release + place_z
                 elif len(parsed) == 3:
                     fx, fy, fz = parsed[0][0]
                     rx, ry, rz = parsed[2][0]
                     release_z = max(rz + place_z, self.min_z_m)
                     above_pot_z = release_z + max(pot_above_z, 0.01)
-                    parsed[0][0][2] = max(fz, release_z + lift_z)
+                    # 用当前实际指尖高度 + lift_z 作为抓后抬升（避免用 release_z 叠加拉太高超限）
+                    cur_tcp_z = None
+                    with self._lock:
+                        if self._flange_T is not None:
+                            cur_tcp_z = float((self._flange_T @ self.T_flange_tcp)[2, 3])
+                    base_food_z = cur_tcp_z if cur_tcp_z is not None else min(fz, release_z)
                     parsed[1][0][:] = [rx, ry, above_pot_z]
                     parsed[2][0][:] = [rx, ry, release_z]
+                    if lift_z > 1e-4:
+                        parsed[0][0][2] = max(base_food_z + lift_z, self.min_z_m)
+                    else:
+                        # 跳过多余的 wp#1，直接去锅目标正上方
+                        parsed = [parsed[1], parsed[2]]
                     self._log_task(
-                        f"[ROS Action] MOVE_TO_POT：先到锅上方 +{pot_above_z*1000:.0f}mm (Z={above_pot_z*1000:.1f}mm)，再垂直下放至 Z={release_z*1000:.1f}mm"
+                        f"[ROS Action] MOVE_TO_POT：先到锅上方 +{pot_above_z*1000:.0f}mm (Z={above_pot_z*1000:.1f}mm)，再下放至 Z={release_z*1000:.1f}mm"
                     )
 
                 resolved: list[PoseStamped] = []

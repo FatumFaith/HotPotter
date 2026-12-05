@@ -457,11 +457,12 @@ async function saveSharedParams(silent = false) {
     open_mm: Number($("pk-open").value),
     close_mm: Number($("pk-close").value),
     speed_pct: Number($("speed-num").value),
+    active_pot_target_id: $("pk-place-pot").value,
     ros_topdown_rpy_deg: [Number($("pk-roll").value), Number($("pk-pitch").value), Number($("pk-yaw").value)],
   });
   if (!silent || !r.ok) toast(r.message, r.ok);
 }
-["pk-grasp-z", "pk-pre-z", "pk-lift-z", "pk-pot-above-z", "pk-place-z", "pk-open", "pk-close", "pk-roll", "pk-pitch", "pk-yaw"].forEach((id) => {
+["pk-grasp-z", "pk-pre-z", "pk-lift-z", "pk-pot-above-z", "pk-place-z", "pk-open", "pk-close", "pk-roll", "pk-pitch", "pk-yaw", "pk-place-pot"].forEach((id) => {
   $(id).addEventListener("change", () => saveSharedParams(false));
 });
 $("btn-save-shared").onclick = () => saveSharedParams(false);
@@ -629,14 +630,14 @@ function renderPoses(poses) {
 }
 
 let lastPotTargetsJson = "";
-function renderPotTargets(targets) {
-  const sig = JSON.stringify(targets);
+function renderPotTargets(targets, activeId = "") {
+  const sig = JSON.stringify(targets) + "|" + activeId;
   if (sig === lastPotTargetsJson) return;
   lastPotTargetsJson = sig;
 
-  const curPk = $("pk-place-pot").value;
-  const curHp = $("hp-pot-target").value;
-  const curSub = $("hp-submit-pot-target").value;
+  const curPk = $("pk-place-pot").value || activeId;
+  const curHp = $("hp-pot-target").value || activeId;
+  const curSub = $("hp-submit-pot-target").value || activeId;
   const opts = targets.map((t) => `<option value="${t.id}">${t.id} (tag${t.pot_tag_id}→${t.target_tag_id})</option>`).join("");
   $("pk-place-pot").innerHTML = `<option value="">不使用锅测绘目标</option>` + opts;
   $("hp-pot-target").innerHTML = `<option value="">保持当前 tag_to_release 不变</option>` + opts;
@@ -772,7 +773,7 @@ async function refresh() {
   }
 
   renderPoses(s.poses || []);
-  renderPotTargets(s.pot_targets || []);
+  renderPotTargets(s.pot_targets || [], (s.config && s.config.active_pot_target_id) || "");
 
   // HotpotOS 联调状态刷新
   if (s.hotpotos) {
