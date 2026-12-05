@@ -954,8 +954,33 @@ class HotpotOSBackend(Node):
     # ------------------------------------------------------------------
     # 底层动作执行（直达固件，不走 MoveIt）
     # ------------------------------------------------------------------
-    def _move_joints_direct(self, target_deg: list[float], speed_pct: int, timeout_s: float = 20.0) -> None:
+    def _ensure_can_ready(self) -> None:
+        """任务启动前自动尝试使能 CAN；若仍停留在拖动示教或未使能，给出明确提示让用户取消示教。"""
         self._ensure_can()
+        with self._lock:
+            cm = self._ctrl_mode
+            ast = self._arm_status
+            en_cnt = sum(1 for x in self._motors_enabled if x)
+        if cm == 0x01 and en_cnt == 6 and ast == 0x00:
+            return
+        if ast in (0x02, 0x03, 0x04):
+            self._soft_clear_ik_error()
+        self._log_task(f"检测到机械臂当前为「{CTRL_MODE_NAMES.get(cm, hex(cm))}」(使能 {en_cnt}/6)，尝试自动使能 CAN...")
+        self.arm_enable()
+        time.sleep(0.35)
+        with self._lock:
+            cm2 = self._ctrl_mode
+            ast2 = self._arm_status
+            en_cnt2 = sum(1 for x in self._motors_enabled if x)
+        if cm2 == 0x02:
+            raise RuntimeError("自动使能 CAN 失败：机械臂仍处于「拖动示教 (TEACHING)」模式，请先取消示教（按一下末端物理示教按键）再开始任务！")
+        if cm2 != 0x01 or en_cnt2 < 6:
+            raise RuntimeError(
+                f"自动使能 CAN 失败（当前模式：{CTRL_MODE_NAMES.get(cm2, hex(cm2))}，使能 {en_cnt2}/6，状态：{ARM_STATUS_NAMES.get(ast2, hex(ast2))}），请先取消示教或检查物理急停！"
+            )
+
+    def _move_joints_direct(self, target_deg: list[float], speed_pct: int, timeout_s: float = 20.0) -> None:
+        self._ensure_can_ready()
         spd = max(1, min(50, int(speed_pct)))
         cmd = [int(round(float(v) * 1000.0)) for v in target_deg[:6]]
         with self._can_lock:
@@ -965,6 +990,7 @@ class HotpotOSBackend(Node):
         t0 = time.monotonic()
         prev_cur: list[float] | None = None
         stable_ticks = 0
+        settled_loose_ticks = 0
         while time.monotonic() - t0 < timeout_s:
             if self._cancel_event.is_set():
                 raise RuntimeError("任务已被安全中断")
@@ -985,6 +1011,12 @@ class HotpotOSBackend(Node):
                         return
                 else:
                     stable_ticks = 0
+                if err <= 2.0 and delta <= 0.08:
+                    settled_loose_ticks += 1
+                    if settled_loose_ticks >= 10:
+                        return
+                else:
+                    settled_loose_ticks = 0
             # 周期补发防丢包
             with self._can_lock:
                 self.piper.MotionCtrl_2(0x01, 0x01, spd, 0x00)
@@ -1014,7 +1046,7 @@ class HotpotOSBackend(Node):
         auto_tilt: bool = True,
     ) -> None:
         """把目标指尖（tcp_link）位姿换算为法兰位姿，直接发给 PiPER EndPoseCtrl；遇 J4/逆解超限时自动向外微倾重试。"""
-        self._ensure_can()
+        self._ensure_can_ready()
         x, y, z = tcp_xyz_m
         if z < self.min_z_m:
             raise ValueError(f"目标 Z={z*1000:.1f}mm 低于安全下限 {self.min_z_m*1000:.0f}mm")
@@ -1084,7 +1116,7 @@ class HotpotOSBackend(Node):
             raise TimeoutError(f"末端位姿直达超时（>{timeout_s:.0f}s，请确认目标在可达范围内）")
 
     def _set_gripper_direct(self, width_mm: float, effort: float = 0.6) -> None:
-        self._ensure_can()
+        self._ensure_can_ready()
         w_mm = max(0.0, min(self.gripper_max_mm, float(width_mm)))
         eff = int(round(max(0.1, min(1.0, float(effort))) * 2000.0))
         with self._can_lock:
@@ -1518,6 +1550,10 @@ class HotpotOSBackend(Node):
         return True, "已落盘 HotpotOS planner_real.yaml（Task Manager 每次接单自动热重载，无需重启）"
 
     def submit_hotpotos_task(self, food_tag_id: int, pot_target_id: str = "", action: str = "place") -> tuple[bool, str]:
+        try:
+            self._ensure_can_ready()
+        except Exception as exc:
+            return False, str(exc)
         pt_id = str(pot_target_id or "").strip()
         if pt_id and action == "place":
             ok, msg = self.apply_pot_target_to_hotpotos(pt_id)
