@@ -962,6 +962,8 @@ class HotpotOSBackend(Node):
             self.piper.JointCtrl(*cmd)
 
         t0 = time.monotonic()
+        prev_cur: list[float] | None = None
+        stable_ticks = 0
         while time.monotonic() - t0 < timeout_s:
             if self._cancel_event.is_set():
                 raise RuntimeError("任务已被安全中断")
@@ -974,9 +976,14 @@ class HotpotOSBackend(Node):
                 raise RuntimeError(f"机械臂状态异常：{ARM_STATUS_NAMES.get(ast, hex(ast))}（已自动原地软清错、保持使能）")
             if len(cur) == 6:
                 err = max(abs(cur[i] - target_deg[i]) for i in range(6))
-                if err <= 1.5:
-                    time.sleep(0.25)
-                    return
+                delta = max(abs(cur[i] - prev_cur[i]) for i in range(6)) if prev_cur else 999.0
+                prev_cur = cur
+                if err <= 0.8 and delta <= 0.12:
+                    stable_ticks += 1
+                    if stable_ticks >= 4:
+                        return
+                else:
+                    stable_ticks = 0
             # 周期补发防丢包
             with self._can_lock:
                 self.piper.MotionCtrl_2(0x01, 0x01, spd, 0x00)
@@ -1616,9 +1623,10 @@ class HotpotOSBackend(Node):
             self._cancel_event.clear()
             target_deg = [math.degrees(float(v)) for v in gh.request.joints_rad[:6]]
             spd = max(1, min(50, int(round(float(gh.request.speed_ratio or 0.15) * 100.0))))
-            settle = float(gh.request.settle_sec) if gh.request.settle_sec > 0 else 0.5
+            settle = float(gh.request.settle_sec) if gh.request.settle_sec > 0 else 1.5
+            settle = max(settle, 1.5)
             try:
-                self._log_task(f"[ROS Action] move_joints -> {[round(v, 1) for v in target_deg]}° ({spd}%)", "ROS 关节运动")
+                self._log_task(f"[ROS Action] move_joints -> {[round(v, 1) for v in target_deg]}° ({spd}%, 停稳 {settle:.1f}s)", "ROS 关节运动")
                 self._move_joints_direct(target_deg, spd)
                 time.sleep(min(settle, 3.0))
                 res.success, res.message = True, "ok"
@@ -1721,6 +1729,22 @@ class HotpotOSBackend(Node):
                         parsed = [parsed[1], parsed[2]]
                     self._log_task(
                         f"[ROS Action] MOVE_TO_POT：先到锅上方 +{pot_above_z*1000:.0f}mm (Z={above_pot_z*1000:.1f}mm)，再下放至 Z={release_z*1000:.1f}mm"
+                    )
+
+                # 3) RETURN/retreat (1点)：松爪后先原路垂直上升 pot_above_z（默认 90mm）完全脱离滤网/锅沿，再 go_home
+                elif len(parsed) == 1:
+                    cur_tcp = None
+                    with self._lock:
+                        if self._flange_T is not None:
+                            cur_tcp = self._flange_T @ self.T_flange_tcp
+                    if cur_tcp is not None:
+                        cx, cy, cz = [float(v) for v in cur_tcp[:3, 3]]
+                        retreat_z = max(cz + max(pot_above_z, 0.05), parsed[0][0][2])
+                        parsed[0][0][:] = [cx, cy, retreat_z]
+                    else:
+                        parsed[0][0][2] = parsed[0][0][2] + max(pot_above_z, 0.05)
+                    self._log_task(
+                        f"[ROS Action] RETURN 撤离：先原路垂直上升至 Z={parsed[0][0][2]*1000:.1f}mm（完全脱离夹持机构后再回 home）"
                     )
 
                 resolved: list[PoseStamped] = []
