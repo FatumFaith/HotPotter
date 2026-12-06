@@ -1033,10 +1033,25 @@ class HotpotOSBackend(Node):
                 f"自动使能 CAN 失败（当前模式：{CTRL_MODE_NAMES.get(cm2, hex(cm2))}，使能 {en_cnt2}/6，状态：{ARM_STATUS_NAMES.get(ast2, hex(ast2))}），请先取消示教或检查物理急停！"
             )
 
+    # PiPER-X 物理关节限位（度），防止示教误差（如 J2=-1.6°）导致到位卡死或后续 EndPoseCtrl 超限
+    JOINT_LIMITS_DEG = (
+        (-149.0, 149.0),
+        (0.5, 179.0),
+        (-169.0, -0.5),
+        (-88.0, 88.0),
+        (-88.0, 88.0),
+        (-169.0, 169.0),
+    )
+
     def _move_joints_direct(self, target_deg: list[float], speed_pct: int, timeout_s: float = 20.0) -> None:
         self._ensure_can_ready()
         spd = max(1, min(80, int(speed_pct)))
-        cmd = [int(round(float(v) * 1000.0)) for v in target_deg[:6]]
+        clamped = [
+            max(lo, min(hi, float(v)))
+            for v, (lo, hi) in zip(target_deg[:6], self.JOINT_LIMITS_DEG)
+        ]
+        target_deg = clamped
+        cmd = [int(round(v * 1000.0)) for v in target_deg]
         with self._can_lock:
             self.piper.MotionCtrl_2(0x01, 0x01, spd, 0x00)
             self.piper.JointCtrl(*cmd)
