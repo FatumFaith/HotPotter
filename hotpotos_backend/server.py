@@ -1923,7 +1923,13 @@ class HotpotOSBackend(Node):
                         self._set_gripper_direct(open_mm, 0.6)
                     gx, gy, gz = parsed[1][0]
                     grasp_h = max(gz + grasp_z, self.min_z_m)
-                    pre_h = grasp_h + max(pre_z, 0.01)
+                    req_above_delta = parsed[0][0][2] - parsed[1][0][2]
+                    # 取出锅内滤网时（HotpotOS 传入 +90mm 悬停），保留 pot_above_z (+90mm) 高位先提起越过锅沿，再垂直下探；
+                    # 普通桌面取菜则沿用 pre_z (+20mm)
+                    if req_above_delta >= 0.05:
+                        pre_h = grasp_h + max(pot_above_z, req_above_delta)
+                    else:
+                        pre_h = grasp_h + max(pre_z, 0.01)
                     parsed[0][0][2] = pre_h
                     parsed[1][0][2] = grasp_h
 
