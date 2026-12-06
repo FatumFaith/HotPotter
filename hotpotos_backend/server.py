@@ -382,14 +382,25 @@ class PotTargetStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps(self.targets, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    @staticmethod
+    def _normalize_entry(tid: str, item: dict) -> dict:
+        out = {"id": tid, **item}
+        off_m = out.get("tag_offset_m")
+        if not (isinstance(off_m, list) and len(off_m) == 3):
+            off_m = [0.0, 0.0, 0.0]
+        out["tag_offset_m"] = [round(float(v), 5) for v in off_m]
+        out["tag_offset_mm"] = [round(float(v) * 1000.0, 1) for v in out["tag_offset_m"]]
+        return out
+
     def list_all(self) -> list[dict]:
         with self._lock:
-            return [{"id": k, **v} for k, v in self.targets.items()]
+            return [self._normalize_entry(k, v) for k, v in self.targets.items()]
 
     def get(self, target_id: str) -> dict | None:
+        tid = str(target_id).strip()
         with self._lock:
-            item = self.targets.get(str(target_id).strip())
-            return {"id": str(target_id).strip(), **item} if item else None
+            item = self.targets.get(tid)
+            return self._normalize_entry(tid, item) if item else None
 
     def save(
         self,
@@ -400,29 +411,47 @@ class PotTargetStore:
         position_m: list[float],
         orientation_xyzw: list[float],
         z_offset_m: float = 0.0,
+        tag_offset_m: list[float] | None = None,
         samples: int = 1,
         note: str = "",
     ) -> dict:
         tid = str(target_id).strip()
         if not tid:
             raise ValueError("放置目标 ID 不能为空")
-        entry = {
-            "pot_tag_id": int(pot_tag_id),
-            "target_tag_id": int(target_tag_id),
-            "position_m": [round(float(v), 5) for v in position_m[:3]],
-            "position_mm": [round(float(v) * 1000.0, 1) for v in position_m[:3]],
-            "orientation_xyzw": [round(float(v), 6) for v in orientation_xyzw[:4]],
-            "z_offset_m": round(float(z_offset_m), 4),
-            "samples": int(samples),
-            "note": str(note),
-            "updated": datetime.now().isoformat(timespec="seconds"),
-        }
         with self._lock:
+            # 若重测绘同名锅位且未传 tag_offset_m，保留原有手动偏置（否则默认 [0,0,0]）
+            prev_off = (self.targets.get(tid) or {}).get("tag_offset_m")
+            off = tag_offset_m if (isinstance(tag_offset_m, list) and len(tag_offset_m) == 3) else (
+                prev_off if (isinstance(prev_off, list) and len(prev_off) == 3) else [0.0, 0.0, 0.0]
+            )
+            off_m = [round(float(v), 5) for v in off]
+            entry = {
+                "pot_tag_id": int(pot_tag_id),
+                "target_tag_id": int(target_tag_id),
+                "position_m": [round(float(v), 5) for v in position_m[:3]],
+                "position_mm": [round(float(v) * 1000.0, 1) for v in position_m[:3]],
+                "orientation_xyzw": [round(float(v), 6) for v in orientation_xyzw[:4]],
+                "tag_offset_m": off_m,
+                "tag_offset_mm": [round(float(v) * 1000.0, 1) for v in off_m],
+                "z_offset_m": round(float(z_offset_m), 4),
+                "samples": int(samples),
+                "note": str(note),
+                "updated": datetime.now().isoformat(timespec="seconds"),
+            }
             self.targets[tid] = entry
             self._save_unlocked()
         return {"id": tid, **entry}
 
-    def rename_or_edit(self, target_id: str, *, new_id: str | None = None, z_offset_m=None, note: str | None = None) -> str:
+    def rename_or_edit(
+        self,
+        target_id: str,
+        *,
+        new_id: str | None = None,
+        z_offset_m=None,
+        tag_offset_mm=None,
+        tag_offset_m=None,
+        note: str | None = None,
+    ) -> str:
         tid = str(target_id).strip()
         with self._lock:
             if tid not in self.targets:
@@ -435,6 +464,22 @@ class PotTargetStore:
                 raise ValueError(f"目标 ID 已存在：{dst}")
             if z_offset_m is not None and z_offset_m != "":
                 item["z_offset_m"] = round(float(z_offset_m), 4)
+            if tag_offset_mm is not None:
+                if not (isinstance(tag_offset_mm, list) and len(tag_offset_mm) == 3):
+                    raise ValueError("tag_offset_mm 需要 3 个数值 [dx, dy, dz] (毫米)")
+                vals_mm = [float(v) for v in tag_offset_mm]
+                if any(not (-200.0 <= v <= 200.0) for v in vals_mm):
+                    raise ValueError("AprilTag 坐标系手动偏置需在 -200 ~ +200 mm 之间")
+                item["tag_offset_m"] = [round(v * 1e-3, 5) for v in vals_mm]
+                item["tag_offset_mm"] = [round(v, 1) for v in vals_mm]
+            elif tag_offset_m is not None:
+                if not (isinstance(tag_offset_m, list) and len(tag_offset_m) == 3):
+                    raise ValueError("tag_offset_m 需要 3 个数值 [dx, dy, dz] (米)")
+                vals_m = [float(v) for v in tag_offset_m]
+                if any(not (-0.2 <= v <= 0.2) for v in vals_m):
+                    raise ValueError("AprilTag 坐标系手动偏置需在 -0.2 ~ +0.2 m 之间")
+                item["tag_offset_m"] = [round(v, 5) for v in vals_m]
+                item["tag_offset_mm"] = [round(v * 1000.0, 1) for v in vals_m]
             if note is not None:
                 item["note"] = str(note)
             item["updated"] = datetime.now().isoformat(timespec="seconds")
@@ -915,9 +960,15 @@ class HotpotOSBackend(Node):
             time.sleep(0.1)
         with self._can_lock:
             self.piper.MotionCtrl_2(0x01, 0x01, self.speed_pct, 0x00)
-        time.sleep(0.2)
-        if not ok:
-            return False, "使能未完全就绪，请检查物理急停或示教按键"
+        time.sleep(0.25)
+        with self._lock:
+            cm_now = self._ctrl_mode
+            ast_now = self._arm_status
+            en_now = sum(1 for x in self._motors_enabled if x)
+        if cm_now == 0x02:
+            return False, "自动切入 CAN 失败：机械臂仍处于「拖动示教 (TEACHING)」，请先按一下末端物理示教按键退出，再点「使能 (CAN)」"
+        if not ok or cm_now != 0x01 or en_now < 6:
+            return False, f"使能未完全就绪（当前：{CTRL_MODE_NAMES.get(cm_now, hex(cm_now))}，使能 {en_now}/6，状态：{ARM_STATUS_NAMES.get(ast_now, hex(ast_now))}），请检查物理急停或示教按键"
         return True, f"已使能并切入 CAN 控制（速度 {self.speed_pct}%）"
 
     def enter_teaching(self) -> tuple[bool, str]:
@@ -1242,7 +1293,8 @@ class HotpotOSBackend(Node):
         if not self.hotpotos_yaml.is_file():
             return False, f"未找到 HotpotOS 配置文件：{self.hotpotos_yaml}"
         raw = yaml.safe_load(self.hotpotos_yaml.read_text(encoding="utf-8")) or {}
-        pos = list(item["position_m"])
+        off = item.get("tag_offset_m") or [0.0, 0.0, 0.0]
+        pos = [float(item["position_m"][i]) + float(off[i]) for i in range(3)]
         pos[2] = round(float(pos[2]) + float(item.get("z_offset_m", 0.0)), 5)
         raw["pot_tag_id"] = int(item["pot_tag_id"])
         raw["tag_to_release"] = {
@@ -1374,7 +1426,9 @@ class HotpotOSBackend(Node):
                         time.sleep(0.4)
                 self._log_task(f"检测锅基准 tag {pot_tag} 并换算目标「{place_pot_target_id}」...", "锅目标换算")
                 T_base_pot = self._detect_tag_base_T(pot_tag)
-                T_pot_tgt = make_T(pt["position_m"], pt["orientation_xyzw"])
+                off = pt.get("tag_offset_m") or [0.0, 0.0, 0.0]
+                eff_pos = [float(pt["position_m"][i]) + float(off[i]) for i in range(3)]
+                T_pot_tgt = make_T(eff_pos, pt["orientation_xyzw"])
                 T_base_tgt = T_base_pot @ T_pot_tgt
                 tx, ty, tz = [float(v) for v in T_base_tgt[:3, 3]]
                 drop_z = max(tz + float(pt.get("z_offset_m", 0.0)) + place_z, self.min_z_m)
@@ -1577,7 +1631,8 @@ class HotpotOSBackend(Node):
             pt = self.pot_target_store.get(pot_target_id)
             if pt is None:
                 return False, f"锅目标位置 ID「{pot_target_id}」不存在"
-            pos = list(pt["position_m"])
+            off = pt.get("tag_offset_m") or [0.0, 0.0, 0.0]
+            pos = [float(pt["position_m"][i]) + float(off[i]) for i in range(3)]
             pos[2] = round(float(pos[2]) + float(pt.get("z_offset_m", 0.0)), 5)
             raw["pot_tag_id"] = int(pt["pot_tag_id"])
             raw["tag_to_release"] = {
@@ -2083,9 +2138,15 @@ class Handler(BaseHTTPRequestHandler):
                     str(body.get("id", "")),
                     new_id=body.get("new_id"),
                     z_offset_m=body.get("z_offset_m"),
+                    tag_offset_mm=body.get("tag_offset_mm"),
+                    tag_offset_m=body.get("tag_offset_m"),
                     note=body.get("note"),
                 )
-                ok, msg = True, f"已更新锅目标「{new_id}」"
+                if self.node.cfg_store.get_all().get("active_pot_target_id") == new_id:
+                    self.node.apply_pot_target_to_hotpotos(new_id)
+                pt = self.node.pot_target_store.get(new_id)
+                off_txt = f"（tag系偏置 {pt['tag_offset_mm']} mm）" if pt else ""
+                ok, msg = True, f"已更新锅目标「{new_id}」{off_txt}，已落盘并热生效"
             elif path == "/api/pot_targets/delete":
                 tid = str(body.get("id", ""))
                 self.node.pot_target_store.delete(tid)

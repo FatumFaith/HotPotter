@@ -71,6 +71,39 @@
   th, td { text-align: left; padding: 6px 5px; border-bottom: 1px solid var(--line); vertical-align: middle; }
   th { color: var(--muted); font-weight: 500; }
   .scroll { max-height: 240px; overflow: auto; }
+  .preflight {
+    padding: 9px 18px; background: #12171e; border-bottom: 1px solid var(--line);
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px;
+  }
+  .pf-label { color: var(--muted); font-weight: 600; margin-right: 2px; }
+  .pf-hint { color: #cbd5e1; margin-left: 4px; }
+  .wf-card { background: #141b24; border: 1px solid #2b394b; border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+  .wf-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+  .wf-tab {
+    background: #1c2430; color: #9fb0c4; border: 1px solid var(--line);
+    border-radius: 7px; padding: 6px 10px; font-size: 12px; font-weight: 600;
+  }
+  .wf-tab.active { background: #1d4ed8; border-color: #3b82f6; color: #fff; }
+  .wf-tab.classic { margin-left: auto; background: #1c222b; }
+  .wf-tab.classic.active { background: #334155; border-color: #64748b; color: #fff; }
+  .safety-strip {
+    display: flex; gap: 6px; flex-wrap: wrap; align-items: center;
+    padding-top: 8px; border-top: 1px solid var(--line);
+  }
+  .sop-banner {
+    background: rgba(59,130,246,.08); border: 1px solid rgba(59,130,246,.28);
+    color: #bfdbfe; border-radius: 7px; padding: 7px 10px; font-size: 12px; margin-bottom: 10px;
+  }
+  .sop-banner.warn { background: rgba(245,158,11,.10); border-color: rgba(245,158,11,.35); color: #fde68a; }
+  .step-hidden { display: none !important; }
+  .step-order-1 { order: 1; } .step-order-2 { order: 2; } .step-order-3 { order: 3; } .step-order-4 { order: 4; } .step-order-5 { order: 5; }
+  .classic-mode #card-arm { order: 1; }
+  .classic-mode #card-tasks { order: 2; }
+  .classic-mode #card-pot-targets { order: 3; }
+  .classic-mode #card-detect { order: 4; }
+  .classic-mode #card-poses { order: 5; }
+  #global-toast { font-size: 12px; min-height: 18px; }
+  #global-toast.ok { color: var(--ok); } #global-toast.err { color: var(--err); }
 </style>
 </head>
 <body>
@@ -84,6 +117,17 @@
   <span class="spacer"></span>
   <span class="pill" id="p-task">空闲</span>
 </header>
+
+<section class="preflight" aria-label="开工安检条">
+  <span class="pf-label">开工安检</span>
+  <span class="pill" id="pf-can">CAN —</span>
+  <span class="pill" id="pf-tags">Tag —</span>
+  <span class="pill" id="pf-poses">点位 —</span>
+  <span class="pill" id="pf-slot">下一锅位 —</span>
+  <span class="pf-hint" id="pf-next">正在检查设备状态…</span>
+  <span class="spacer"></span>
+  <a id="demo-link" href="#" target="_blank" style="color:#60a5fa;text-decoration:none;font-weight:600">打开点菜演示页 (:8000) ↗</a>
+</section>
 
 <main>
   <!-- 左栏：实时视频 + 任务日志 -->
@@ -133,9 +177,30 @@
   </div>
 
   <!-- 右栏：机械臂状态控制 + 任务执行 + 静态位置管理 -->
-  <div class="col">
+  <div class="col" id="right-col">
+    <section class="wf-card" aria-label="调试向导与全局安全">
+      <div class="wf-tabs">
+        <button class="wf-tab active" data-wf="step1">1. 连接与安检</button>
+        <button class="wf-tab" data-wf="step2">2. 示教存点 &amp; 双视角</button>
+        <button class="wf-tab" data-wf="step3">3. 锅位测绘</button>
+        <button class="wf-tab" data-wf="step4">4. 单步 &amp; 闭环联调</button>
+        <button class="wf-tab classic" data-wf="all" title="恢复队友原本平铺展开的全部卡片视图">全部展开 (经典)</button>
+      </div>
+      <div class="hint">按 1 → 4 顺序调试（熟悉老页面的队友可随时点右上角「全部展开」）。</div>
+      <div class="safety-strip">
+        <span class="pf-label">全局急操</span>
+        <button class="sm ok" id="qk-enable">使能 (CAN)</button>
+        <button class="sm" id="qk-clear">清除错误</button>
+        <button class="sm warn" id="qk-teach">进入示教</button>
+        <button class="sm danger" id="qk-stop">安全停机 (锁位)</button>
+        <span class="mono" id="qk-mode" style="color:var(--muted);font-size:11.5px;margin-left:auto">—</span>
+      </div>
+      <div id="global-toast"></div>
+    </section>
+
     <!-- 1. 机械臂状态与控制 -->
-    <section class="card">
+    <section class="card step-order-1" id="card-arm" data-step="step1">
+      <div class="sop-banner" id="sop-step1"><b>Step 1：</b>确认顶部「CAN」为绿灯；若显示「拖动示教 (TEACHING)」，请先按一下机械臂末端物理按键退出示教，再点「使能 (CAN)」。</div>
       <h2>1. 机械臂状态与控制</h2>
       <div class="kv">
         <div>控制模式</div><div class="mono" id="v-mode">—</div>
@@ -162,7 +227,8 @@
     </section>
 
     <!-- 2. 启动任务 -->
-    <section class="card">
+    <section class="card step-order-5" id="card-tasks" data-step="step4">
+      <div class="sop-banner"><b>Step 4：</b>可先用下方「夹持一次」测单步高度与姿态，或直接点击左侧「HotpotOS 完整任务」的 <b>下锅任务 / 取出任务</b> 做闭环验证。</div>
       <h2>2. 任务控制</h2>
       <div class="tabs">
         <button class="tab active" data-tab="pick">夹持一次</button>
@@ -274,7 +340,8 @@
     </section>
 
     <!-- 3. 锅目标测绘 -->
-    <section class="card">
+    <section class="card step-order-4" id="card-pot-targets" data-step="step3">
+      <div class="sop-banner warn"><b>Step 3：</b>让画面同时看到「锅基准 Tag（默认 2）」与「锅内临时目标 Tag」后点击测绘。注意核对 <b>z_offset_m (+z)</b> 和排在第一位的 <b>NEXT</b> 槽位。</div>
       <h2>3. 锅目标测绘（锅 Tag → 放置目标 Tag）</h2>
       <div class="grid2" style="margin-bottom:8px">
         <div class="field">
@@ -313,7 +380,8 @@
     </section>
 
     <!-- 4. HotpotOS DETECT 双视角配置 -->
-    <section class="card">
+    <section class="card step-order-3" id="card-detect" data-step="step2">
+      <div class="sop-banner"><b>Step 2b：</b>把上面保存的静态点位绑定给 <code>pot_view</code>（看锅位）、<code>food_view</code>（看菜位）和 <code>serve_pose</code>（出菜位），点下方保存即热生效。</div>
       <h2>4. HotpotOS DETECT 双视角与联调配置</h2>
       <div class="grid2" style="margin-bottom:8px">
         <div class="field">
@@ -357,7 +425,8 @@
     </section>
 
     <!-- 5. 静态位置管理 -->
-    <section class="card">
+    <section class="card step-order-2" id="card-poses" data-step="step2">
+      <div class="sop-banner"><b>Step 2a：</b>点「进入示教」手拖机械臂摆到观察/出菜位后，在此保存为 <code>home</code>、<code>pot1</code>（看锅）、<code>food_view</code>（看菜）、<code>plate</code>（出菜）。</div>
       <h2>5. 静态位置管理（持久化保存）</h2>
       <div class="row" style="margin-bottom:10px">
         <input type="text" id="new-pose-name" placeholder="输入新位置名称（如：看锅位 / 放菜位）" style="flex:1">
@@ -387,7 +456,31 @@ async function post(path, body = {}) {
 function toast(msg, ok = true) {
   $("toast").textContent = msg;
   $("toast").className = ok ? "ok" : "err";
+  if ($("global-toast")) {
+    $("global-toast").textContent = msg;
+    $("global-toast").className = ok ? "ok" : "err";
+  }
 }
+
+$("demo-link").href = `${location.protocol}//${location.hostname}:8000/`;
+
+const WF_STORAGE_KEY = "hotpotos.backendDebugStep";
+function setWorkflowStep(step) {
+  const valid = ["step1", "step2", "step3", "step4", "all"].includes(step) ? step : "step1";
+  try { localStorage.setItem(WF_STORAGE_KEY, valid); } catch {}
+  document.querySelectorAll(".wf-tab").forEach((b) => b.classList.toggle("active", b.dataset.wf === valid));
+  const rcol = $("right-col");
+  rcol.classList.toggle("classic-mode", valid === "all");
+  ["card-arm", "card-tasks", "card-pot-targets", "card-detect", "card-poses"].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    el.classList.toggle("step-hidden", valid !== "all" && el.dataset.step !== valid);
+  });
+}
+document.querySelectorAll(".wf-tab").forEach((btn) => {
+  btn.onclick = () => setWorkflowStep(btn.dataset.wf);
+});
+setWorkflowStep((() => { try { return localStorage.getItem(WF_STORAGE_KEY) || "step1"; } catch { return "step1"; } })());
 
 // Tabs
 document.querySelectorAll(".tab").forEach((btn) => {
@@ -431,6 +524,10 @@ $("btn-safe-stop").onclick = async () => {
   toast(r.message, r.ok);
   refresh();
 };
+$("qk-enable").onclick = () => $("btn-enable").click();
+$("qk-clear").onclick = () => $("btn-clear").click();
+$("qk-teach").onclick = () => $("btn-teach").click();
+$("qk-stop").onclick = () => $("btn-safe-stop").click();
 $("btn-cancel-task").onclick = async () => {
   const r = await post("/api/task/cancel");
   toast(r.message, r.ok);
@@ -683,11 +780,16 @@ function renderPotTargets(targets, activeId = "", occupied = {}) {
   targets.forEach((t, idx) => {
     const tr = document.createElement("tr");
     const zNote = t.z_offset_m ? ` (+z=${(t.z_offset_m * 1000).toFixed(0)}mm)` : "";
+    const offMm = Array.isArray(t.tag_offset_mm) && t.tag_offset_mm.length === 3 ? t.tag_offset_mm : [0, 0, 0];
+    const offNonZero = offMm.some((v) => Math.abs(v) > 1e-6);
+    const offNote = `<div style="color:${offNonZero ? "#f59e0b" : "var(--muted)"};font-size:11px">tag系偏置: [${offMm.join(", ")}] mm</div>`;
     const occTag = occupied[t.id];
-    const occBadge = occTag !== undefined
+    const isNext = occTag === undefined && targets.find((x) => occupied[x.id] === undefined)?.id === t.id;
+    const nextBadge = isNext ? `<span class="pill warn" style="margin-left:4px;font-size:10px">NEXT</span>` : "";
+    const occBadge = (occTag !== undefined
       ? `<span class="pill err" style="margin-left:4px;font-size:10px">占用:tag${occTag}</span>`
-      : `<span class="pill ok" style="margin-left:4px;font-size:10px">空闲</span>`;
-    tr.innerHTML = `<td class="mono"><span style="color:var(--muted)">#${idx + 1}</span> <b>${t.id}</b>${occBadge}</td><td class="mono">tag${t.pot_tag_id}→${t.target_tag_id} | [${t.position_mm.join(", ")}]${zNote}</td>`;
+      : `<span class="pill ok" style="margin-left:4px;font-size:10px">空闲</span>`) + nextBadge;
+    tr.innerHTML = `<td class="mono"><span style="color:var(--muted)">#${idx + 1}</span> <b>${t.id}</b>${occBadge}</td><td class="mono">tag${t.pot_tag_id}→${t.target_tag_id} | [${t.position_mm.join(", ")}]${zNote}${offNote}</td>`;
     const td = document.createElement("td");
     td.className = "row";
     td.style.gap = "4px";
@@ -710,6 +812,24 @@ function renderPotTargets(targets, activeId = "", occupied = {}) {
       const next = [...ids];
       [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
       const r = await post("/api/pot_slots/priority", { priority: next });
+      toast(r.message, r.ok);
+      refresh();
+    };
+
+    const bOff = document.createElement("button");
+    bOff.className = "sm primary"; bOff.textContent = "偏置";
+    bOff.title = "调整该锅位在锅 AprilTag 坐标系下的手动偏置 [dx, dy, dz] (mm)";
+    bOff.onclick = async () => {
+      const raw = prompt(
+        `调整锅位「${t.id}」在锅 AprilTag 坐标系下的手动偏置 dx, dy, dz（单位：毫米 mm，逗号分隔，默认 0, 0, 0）：`,
+        offMm.join(", ")
+      );
+      if (raw === null) return;
+      const arr = raw.split(",").map((x) => Number(x.trim()));
+      if (arr.length !== 3 || arr.some((x) => !Number.isFinite(x))) {
+        return toast("请输入 3 个合法数字（如：0, 0, 0）", false);
+      }
+      const r = await post("/api/pot_targets/update", { id: t.id, tag_offset_mm: arr });
       toast(r.message, r.ok);
       refresh();
     };
@@ -742,7 +862,7 @@ function renderPotTargets(targets, activeId = "", occupied = {}) {
       refresh();
     };
 
-    td.append(bUp, bDn, bSync, bRen, bDel);
+    td.append(bUp, bDn, bOff, bSync, bRen, bDel);
     tr.appendChild(td);
     tbody.appendChild(tr);
   });
@@ -828,6 +948,7 @@ async function refresh() {
 
   renderPoses(s.poses || []);
   renderPotTargets(s.pot_targets || [], (s.config && s.config.active_pot_target_id) || "", s.pot_slots_occupied || {});
+  updatePreflight(s);
 
   // HotpotOS 联调状态刷新
   if (s.hotpotos) {
@@ -862,6 +983,75 @@ async function refresh() {
       $("hp-logs").textContent = hp.history.join("\n");
       $("hp-logs").scrollTop = $("hp-logs").scrollHeight;
     }
+  }
+}
+
+function updatePreflight(s) {
+  const a = s.arm || {};
+  const dets = s.detections || [];
+  const hp = s.hotpotos || {};
+  const hpCfg = hp.config || {};
+  const poses = s.poses || [];
+  const targets = s.pot_targets || [];
+  const occ = s.pot_slots_occupied || {};
+
+  $("qk-mode").textContent = `${a.ctrl_mode_name || "—"} | ${a.arm_status_name || "—"}`;
+
+  // 1) CAN gate
+  const canOk = a.connected && a.ctrl_mode === 1 && a.arm_status === 0 && a.enabled_count === 6;
+  if (canOk) {
+    $("pf-can").textContent = "CAN 可控 ✓";
+    $("pf-can").className = "pill ok";
+  } else if (a.ctrl_mode === 2) {
+    $("pf-can").textContent = "示教锁死 (TEACHING) ✗";
+    $("pf-can").className = "pill warn";
+  } else {
+    $("pf-can").textContent = `CAN 未就绪 (${a.arm_status_name || "断开"}) ✗`;
+    $("pf-can").className = "pill err";
+  }
+
+  // 2) Tag visibility
+  const potTag = Number(hpCfg.pot_tag_id ?? s.config?.pot_tag_id ?? 2);
+  const foodTag = (hpCfg.food_tag_ids && hpCfg.food_tag_ids.length) ? Number(hpCfg.food_tag_ids[0]) : Number($("hp-submit-tag")?.value ?? 3);
+  const seenIds = new Set(dets.map((d) => Number(d.id)));
+  const seePot = seenIds.has(potTag);
+  const seeFood = seenIds.has(foodTag);
+  $("pf-tags").textContent = `锅tag${potTag}:${seePot ? "✓" : "✗"} 菜tag${foodTag}:${seeFood ? "✓" : "✗"}`;
+  $("pf-tags").className = "pill " + (seePot && seeFood ? "ok" : (seePot || seeFood ? "warn" : "err"));
+
+  // 3) Poses readiness
+  const poseNames = new Set(poses.map((p) => p.name));
+  const hasHome = poseNames.has("home");
+  const hasViews = hpCfg.exists && (hpCfg.pot_view_joints_deg || []).length === 6 && (hpCfg.food_view_joints_deg || []).length === 6;
+  $("pf-poses").textContent = hasHome && hasViews ? "点位/双视角 ✓" : "待补点位/视角";
+  $("pf-poses").className = "pill " + (hasHome && hasViews ? "ok" : "warn");
+
+  // 4) Next pot slot + effective Z height
+  const nextSlot = targets.find((t) => occ[t.id] === undefined && Number(t.pot_tag_id ?? potTag) === potTag);
+  const clearanceMm = Math.round(Number(hpCfg.clearance_m ?? 0.01) * 1000);
+  if (!targets.length) {
+    $("pf-slot").textContent = "未测绘锅位 ✗";
+    $("pf-slot").className = "pill err";
+  } else if (!nextSlot) {
+    $("pf-slot").textContent = "锅位已全满 (请取出/清空)";
+    $("pf-slot").className = "pill warn";
+  } else {
+    const zOffMm = Math.round(Number(nextSlot.z_offset_m ?? 0) * 1000);
+    $("pf-slot").textContent = `下一锅位:${nextSlot.id} (z_off=${zOffMm}mm + 净空=${clearanceMm}mm)`;
+    $("pf-slot").className = "pill ok";
+  }
+
+  // Actionable next hint
+  if (a.ctrl_mode === 2) {
+    $("pf-next").textContent = "下一步：按一下机械臂末端物理示教按键退出 TEACHING，再点「使能 (CAN)」。";
+  } else if (!canOk) {
+    $("pf-next").textContent = "下一步：点「清除错误」或「使能 (CAN)」让机械臂进入 NORMAL + CAN_CTRL。";
+  } else if (!hasHome || !hasViews) {
+    $("pf-next").textContent = "下一步：切到 Step 2 存好 home / 看锅 / 看菜位并绑定 DETECT 双视角。";
+  } else if (!targets.length || !nextSlot) {
+    $("pf-next").textContent = !targets.length ? "下一步：切到 Step 3 测绘至少 1 个锅内位置。" : "下一步：点「取出任务」或「清空锅位占用」释放空闲锅位。";
+  } else {
+    $("pf-next").textContent = "安检通过：可直接点左侧「下锅任务」或切到 Step 4 试抓。";
   }
 }
 
