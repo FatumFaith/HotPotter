@@ -1592,6 +1592,8 @@ class HotpotOSBackend(Node):
         pot_rad = [float(v) for v in raw.get("pot_view_joints_rad", [0.0] * 6)]
         food_rad = [float(v) for v in raw.get("food_view_joints_rad", [0.0] * 6)]
         serve_rad = [float(v) for v in raw.get("serve_pose_joints_rad", [])] if isinstance(raw.get("serve_pose_joints_rad"), list) else []
+        serve_wps_rad = raw.get("serve_waypoints_joints_rad") if isinstance(raw.get("serve_waypoints_joints_rad"), list) else []
+        serve_wp_names = [str(x) for x in raw.get("serve_waypoint_names", [])] if isinstance(raw.get("serve_waypoint_names"), list) else []
         ret1_rad = [float(v) for v in raw.get("retrieve_view_1_joints_rad", [])] if isinstance(raw.get("retrieve_view_1_joints_rad"), list) else []
         ret2_rad = [float(v) for v in raw.get("retrieve_view_2_joints_rad", [])] if isinstance(raw.get("retrieve_view_2_joints_rad"), list) else []
         rel = raw.get("tag_to_release") or {}
@@ -1604,6 +1606,8 @@ class HotpotOSBackend(Node):
             "pot_view_joints_deg": [round(math.degrees(v), 2) for v in pot_rad],
             "food_view_joints_deg": [round(math.degrees(v), 2) for v in food_rad],
             "serve_pose_joints_deg": [round(math.degrees(v), 2) for v in serve_rad],
+            "serve_waypoint_names": serve_wp_names,
+            "serve_waypoints_count": len(serve_wps_rad) if serve_wps_rad else (1 if len(serve_rad) == 6 else 0),
             "retrieve_view_1_joints_deg": [round(math.degrees(v), 2) for v in ret1_rad],
             "retrieve_view_2_joints_deg": [round(math.degrees(v), 2) for v in ret2_rad],
             "pot_view_name": self._hotpotos_view_names["pot_view_name"],
@@ -1650,13 +1654,33 @@ class HotpotOSBackend(Node):
             raw["food_view_joints_rad"] = [round(math.radians(v), 5) for v in item["joints_deg"]]
             self._hotpotos_view_names["food_view_name"] = food_name
 
-        serve_name = str(body.get("serve_pose_name", "")).strip()
-        if serve_name:
-            item = self.pose_store.get(serve_name)
-            if item is None:
-                return False, f"出菜固定位「{serve_name}」不存在"
-            raw["serve_pose_joints_rad"] = [round(math.radians(v), 5) for v in item["joints_deg"]]
-            self._hotpotos_view_names["serve_pose_name"] = serve_name
+        if "serve_waypoint_names" in body and isinstance(body["serve_waypoint_names"], list):
+            wp_names = [str(x).strip() for x in body["serve_waypoint_names"] if str(x).strip()]
+            wp_rads: list[list[float]] = []
+            for wn in wp_names:
+                item = self.pose_store.get(wn)
+                if item is None:
+                    return False, f"取出路径点「{wn}」不存在"
+                wp_rads.append([round(math.radians(v), 5) for v in item["joints_deg"]])
+            raw["serve_waypoint_names"] = wp_names
+            raw["serve_waypoints_joints_rad"] = wp_rads
+            if wp_rads:
+                raw["serve_pose_joints_rad"] = wp_rads[-1]
+                self._hotpotos_view_names["serve_pose_name"] = wp_names[-1]
+            else:
+                raw.pop("serve_pose_joints_rad", None)
+                self._hotpotos_view_names["serve_pose_name"] = ""
+        else:
+            serve_name = str(body.get("serve_pose_name", "")).strip()
+            if serve_name:
+                item = self.pose_store.get(serve_name)
+                if item is None:
+                    return False, f"出菜固定位「{serve_name}」不存在"
+                rad = [round(math.radians(v), 5) for v in item["joints_deg"]]
+                raw["serve_pose_joints_rad"] = rad
+                raw["serve_waypoint_names"] = [serve_name]
+                raw["serve_waypoints_joints_rad"] = [rad]
+                self._hotpotos_view_names["serve_pose_name"] = serve_name
 
         for key_name, yaml_key, label in (
             ("retrieve_view_1_name", "retrieve_view_1_joints_rad", "取出观测位 1"),
