@@ -1130,7 +1130,8 @@ class HotpotOSBackend(Node):
 
         base_T_tcp = make_T_rpy_deg(tcp_xyz_m, tcp_rpy_deg)
         spd = max(1, min(50, int(speed_pct)))
-        tilts = [0.0, 15.0, 25.0, 35.0, 45.0, -15.0, -25.0] if auto_tilt else [0.0]
+        # 更细步进的微倾序列：始终找到避开 J4 限位的最小倾角，尽量保持滤网竖直
+        tilts = [0.0, 5.0, 10.0, 14.0, 18.0, 22.0, 28.0, 35.0, -10.0, -18.0] if auto_tilt else [0.0]
 
         for ti, tilt_deg in enumerate(tilts):
             T_base_tcp = self._tilt_tcp_T_outward(base_T_tcp, tilt_deg)
