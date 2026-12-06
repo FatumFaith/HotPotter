@@ -259,6 +259,7 @@ class PoseStore:
 class BackendConfigStore:
     DEFAULTS = {
         "speed_pct": 15,
+        "transit_speed_pct": 45,
         "grasp_z_m": 0.03,
         "pre_z_m": 0.02,
         "lift_z_m": 0.04,
@@ -307,6 +308,8 @@ class BackendConfigStore:
         with self._lock:
             if "speed_pct" in patch and patch["speed_pct"] != "":
                 self.data["speed_pct"] = max(1, min(50, int(patch["speed_pct"])))
+            if "transit_speed_pct" in patch and patch["transit_speed_pct"] != "":
+                self.data["transit_speed_pct"] = max(10, min(80, int(patch["transit_speed_pct"])))
             if "grasp_z_m" in patch and patch["grasp_z_m"] != "":
                 self.data["grasp_z_m"] = round(float(patch["grasp_z_m"]), 4)
             if "pre_z_m" in patch and patch["pre_z_m"] != "":
@@ -1032,7 +1035,7 @@ class HotpotOSBackend(Node):
 
     def _move_joints_direct(self, target_deg: list[float], speed_pct: int, timeout_s: float = 20.0) -> None:
         self._ensure_can_ready()
-        spd = max(1, min(50, int(speed_pct)))
+        spd = max(1, min(80, int(speed_pct)))
         cmd = [int(round(float(v) * 1000.0)) for v in target_deg[:6]]
         with self._can_lock:
             self.piper.MotionCtrl_2(0x01, 0x01, spd, 0x00)
@@ -1350,7 +1353,8 @@ class HotpotOSBackend(Node):
         item = self.pose_store.get(pose_name)
         if item is None:
             return False, f"未找到已保存位置：{pose_name}"
-        spd = self.speed_pct if speed_pct is None else max(1, min(50, int(speed_pct)))
+        transit_spd = int(self.cfg_store.get_all().get("transit_speed_pct", 45))
+        spd = transit_spd if speed_pct is None else max(transit_spd, min(80, int(speed_pct)))
         jdeg = list(item["joints_deg"])
 
         def run():
@@ -1796,13 +1800,15 @@ class HotpotOSBackend(Node):
         with self._task_lock:
             self._cancel_event.clear()
             target_deg = [math.degrees(float(v)) for v in gh.request.joints_rad[:6]]
-            spd = max(1, min(50, int(round(float(gh.request.speed_ratio or 0.15) * 100.0))))
-            settle = float(gh.request.settle_sec) if gh.request.settle_sec > 0 else 1.5
-            settle = max(settle, 1.5)
+            req_spd = int(round(float(gh.request.speed_ratio or 0.15) * 100.0))
+            transit_spd = int(self.cfg_store.get_all().get("transit_speed_pct", 45))
+            spd = max(10, min(80, max(req_spd, transit_spd)))
+            settle = float(gh.request.settle_sec) if gh.request.settle_sec > 0 else 0.6
+            settle = max(min(settle, 1.0), 0.6)
             try:
                 self._log_task(f"[ROS Action] move_joints -> {[round(v, 1) for v in target_deg]}° ({spd}%, 停稳 {settle:.1f}s)", "ROS 关节运动")
                 self._move_joints_direct(target_deg, spd)
-                time.sleep(min(settle, 3.0))
+                time.sleep(settle)
                 res.success, res.message = True, "ok"
                 gh.succeed()
             except Exception as exc:
@@ -1815,7 +1821,9 @@ class HotpotOSBackend(Node):
         with self._task_lock:
             self._cancel_event.clear()
             home = self.pose_store.get("home") or {"joints_deg": [0.0] * 6}
-            spd = max(1, min(50, int(round(float(gh.request.speed_ratio or 0.15) * 100.0))))
+            req_spd = int(round(float(gh.request.speed_ratio or 0.15) * 100.0))
+            transit_spd = int(self.cfg_store.get_all().get("transit_speed_pct", 45))
+            spd = max(10, min(80, max(req_spd, transit_spd)))
             try:
                 self._log_task(f"[ROS Action] go_home ({spd}%)", "ROS 回零")
                 self._move_joints_direct(home["joints_deg"], spd)
