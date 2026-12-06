@@ -576,7 +576,13 @@ class HotpotOSBackend(Node):
         }
         self._hotpotos_current: dict | None = None
         self._hotpotos_history: list[str] = []
-        self._hotpotos_view_names = {"pot_view_name": "", "food_view_name": "", "serve_pose_name": ""}
+        self._hotpotos_view_names = {
+            "pot_view_name": "",
+            "food_view_name": "",
+            "serve_pose_name": "",
+            "retrieve_view_1_name": "",
+            "retrieve_view_2_name": "",
+        }
 
         self.piper: C_PiperInterface_V2 | None = None
         self._connect_can()
@@ -1585,6 +1591,8 @@ class HotpotOSBackend(Node):
         pot_rad = [float(v) for v in raw.get("pot_view_joints_rad", [0.0] * 6)]
         food_rad = [float(v) for v in raw.get("food_view_joints_rad", [0.0] * 6)]
         serve_rad = [float(v) for v in raw.get("serve_pose_joints_rad", [])] if isinstance(raw.get("serve_pose_joints_rad"), list) else []
+        ret1_rad = [float(v) for v in raw.get("retrieve_view_1_joints_rad", [])] if isinstance(raw.get("retrieve_view_1_joints_rad"), list) else []
+        ret2_rad = [float(v) for v in raw.get("retrieve_view_2_joints_rad", [])] if isinstance(raw.get("retrieve_view_2_joints_rad"), list) else []
         rel = raw.get("tag_to_release") or {}
         rel_pos = [round(float(v) * 1000.0, 1) for v in rel.get("position_m", [0.0, 0.0, 0.15])[:3]]
         return {
@@ -1595,9 +1603,13 @@ class HotpotOSBackend(Node):
             "pot_view_joints_deg": [round(math.degrees(v), 2) for v in pot_rad],
             "food_view_joints_deg": [round(math.degrees(v), 2) for v in food_rad],
             "serve_pose_joints_deg": [round(math.degrees(v), 2) for v in serve_rad],
+            "retrieve_view_1_joints_deg": [round(math.degrees(v), 2) for v in ret1_rad],
+            "retrieve_view_2_joints_deg": [round(math.degrees(v), 2) for v in ret2_rad],
             "pot_view_name": self._hotpotos_view_names["pot_view_name"],
             "food_view_name": self._hotpotos_view_names["food_view_name"],
             "serve_pose_name": self._hotpotos_view_names["serve_pose_name"],
+            "retrieve_view_1_name": self._hotpotos_view_names["retrieve_view_1_name"],
+            "retrieve_view_2_name": self._hotpotos_view_names["retrieve_view_2_name"],
             "active_pot_target_id": self.cfg_store.get_all().get("active_pot_target_id", ""),
             "tag_to_release_mm": rel_pos,
             "clearance_m": float(raw.get("clearance_m", 0.12)),
@@ -1644,6 +1656,18 @@ class HotpotOSBackend(Node):
                 return False, f"出菜固定位「{serve_name}」不存在"
             raw["serve_pose_joints_rad"] = [round(math.radians(v), 5) for v in item["joints_deg"]]
             self._hotpotos_view_names["serve_pose_name"] = serve_name
+
+        for key_name, yaml_key, label in (
+            ("retrieve_view_1_name", "retrieve_view_1_joints_rad", "取出观测位 1"),
+            ("retrieve_view_2_name", "retrieve_view_2_joints_rad", "取出观测位 2"),
+        ):
+            vname = str(body.get(key_name, "")).strip()
+            if vname:
+                item = self.pose_store.get(vname)
+                if item is None:
+                    return False, f"{label}「{vname}」不存在"
+                raw[yaml_key] = [round(math.radians(v), 5) for v in item["joints_deg"]]
+                self._hotpotos_view_names[key_name] = vname
 
         pot_target_id = str(body.get("pot_target_id", "")).strip()
         if pot_target_id:

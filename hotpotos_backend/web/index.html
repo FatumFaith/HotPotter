@@ -400,6 +400,16 @@
           <span class="hint mono" id="hp-serve-deg">当前：—</span>
         </div>
         <div class="field">
+          <label>取出观测位 1 (retrieve_view_1)</label>
+          <select id="hp-ret-v1"><option value="">保持当前配置不变（未设用 pot_view）</option></select>
+          <span class="hint mono" id="hp-ret1-deg">当前：—</span>
+        </div>
+        <div class="field">
+          <label>取出观测位 2 (retrieve_view_2，视角 1 找不到自动切此位)</label>
+          <select id="hp-ret-v2"><option value="">保持当前配置不变（可选第二视角）</option></select>
+          <span class="hint mono" id="hp-ret2-deg">当前：—</span>
+        </div>
+        <div class="field">
           <label>锅目标位置 ID (同步到 tag_to_release)</label>
           <select id="hp-pot-target"><option value="">保持当前 tag_to_release 不变</option></select>
           <span class="hint mono" id="hp-rel-mm">当前释放偏置：—</span>
@@ -635,6 +645,8 @@ $("btn-hp-save-cfg").onclick = async () => {
     pot_view_name: $("hp-pot-view").value,
     food_view_name: $("hp-food-view").value,
     serve_pose_name: $("hp-serve-pose").value,
+    retrieve_view_1_name: $("hp-ret-v1").value,
+    retrieve_view_2_name: $("hp-ret-v2").value,
     pot_target_id: $("hp-pot-target").value,
     pot_tag_id: Number($("hp-pot-tag").value),
     food_tag_ids: foodTags,
@@ -688,17 +700,23 @@ function renderPoses(poses) {
   const curPotV = $("hp-pot-view").value;
   const curFoodV = $("hp-food-view").value;
   const curServe = $("hp-serve-pose").value;
+  const curRet1 = $("hp-ret-v1").value;
+  const curRet2 = $("hp-ret-v2").value;
   const opts = poses.map((p) => `<option value="${p.name}">${p.name}</option>`).join("");
   $("goto-pose-select").innerHTML = opts;
   $("pk-place-pose").innerHTML = `<option value="">仅夹起抬升（不放下）</option>` + opts;
   $("hp-pot-view").innerHTML = `<option value="">保持当前配置不变</option>` + opts;
   $("hp-food-view").innerHTML = `<option value="">保持当前配置不变</option>` + opts;
   $("hp-serve-pose").innerHTML = `<option value="">保持当前配置不变（未设则回 home）</option>` + opts;
+  $("hp-ret-v1").innerHTML = `<option value="">保持当前配置不变（未设用 pot_view）</option>` + opts;
+  $("hp-ret-v2").innerHTML = `<option value="">保持当前配置不变（可选第二视角）</option>` + opts;
   if (poses.some((p) => p.name === curGoto)) $("goto-pose-select").value = curGoto;
   if (poses.some((p) => p.name === curPlace)) $("pk-place-pose").value = curPlace;
   if (poses.some((p) => p.name === curPotV)) $("hp-pot-view").value = curPotV;
   if (poses.some((p) => p.name === curFoodV)) $("hp-food-view").value = curFoodV;
   if (poses.some((p) => p.name === curServe)) $("hp-serve-pose").value = curServe;
+  if (poses.some((p) => p.name === curRet1)) $("hp-ret-v1").value = curRet1;
+  if (poses.some((p) => p.name === curRet2)) $("hp-ret-v2").value = curRet2;
 
   const tbody = $("pose-tbody");
   tbody.innerHTML = "";
@@ -962,6 +980,12 @@ async function refresh() {
       $("hp-serve-deg").textContent = (cfg.serve_pose_joints_deg && cfg.serve_pose_joints_deg.length)
         ? `当前：${cfg.serve_pose_joints_deg.join(", ")}°`
         : "当前：未设（默认回 home）";
+      $("hp-ret1-deg").textContent = (cfg.retrieve_view_1_joints_deg && cfg.retrieve_view_1_joints_deg.length)
+        ? `当前：${cfg.retrieve_view_1_joints_deg.join(", ")}°`
+        : "当前：未设（默认用 pot_view）";
+      $("hp-ret2-deg").textContent = (cfg.retrieve_view_2_joints_deg && cfg.retrieve_view_2_joints_deg.length)
+        ? `当前：${cfg.retrieve_view_2_joints_deg.join(", ")}°`
+        : "当前：未设（单视角）";
       const activePt = cfg.active_pot_target_id ? ` [${cfg.active_pot_target_id}]` : "";
       $("hp-rel-mm").textContent = `当前释放偏置${activePt}：[${(cfg.tag_to_release_mm || []).join(", ")}] mm`;
       if (!window._hpCfgInit) {
