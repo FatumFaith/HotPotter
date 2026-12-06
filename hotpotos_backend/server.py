@@ -1312,7 +1312,8 @@ class HotpotOSBackend(Node):
             return False, f"未找到 HotpotOS 配置文件：{self.hotpotos_yaml}"
         raw = yaml.safe_load(self.hotpotos_yaml.read_text(encoding="utf-8")) or {}
         off = item.get("tag_offset_m") or [0.0, 0.0, 0.0]
-        pos = [float(item["position_m"][i]) + float(off[i]) for i in range(3)]
+        T_rel = make_T(item["position_m"], item["orientation_xyzw"]) @ make_T(off, (0.0, 0.0, 0.0, 1.0))
+        pos = [float(v) for v in T_rel[:3, 3]]
         pos[2] = round(float(pos[2]) + float(item.get("z_offset_m", 0.0)), 5)
         raw["pot_tag_id"] = int(item["pot_tag_id"])
         raw["tag_to_release"] = {
@@ -1446,8 +1447,7 @@ class HotpotOSBackend(Node):
                 self._log_task(f"检测锅基准 tag {pot_tag} 并换算目标「{place_pot_target_id}」...", "锅目标换算")
                 T_base_pot = self._detect_tag_base_T(pot_tag)
                 off = pt.get("tag_offset_m") or [0.0, 0.0, 0.0]
-                eff_pos = [float(pt["position_m"][i]) + float(off[i]) for i in range(3)]
-                T_pot_tgt = make_T(eff_pos, pt["orientation_xyzw"])
+                T_pot_tgt = make_T(pt["position_m"], pt["orientation_xyzw"]) @ make_T(off, (0.0, 0.0, 0.0, 1.0))
                 T_base_tgt = T_base_pot @ T_pot_tgt
                 tx, ty, tz = [float(v) for v in T_base_tgt[:3, 3]]
                 drop_z = max(tz + float(pt.get("z_offset_m", 0.0)) + place_z, self.min_z_m)
@@ -1651,7 +1651,8 @@ class HotpotOSBackend(Node):
             if pt is None:
                 return False, f"锅目标位置 ID「{pot_target_id}」不存在"
             off = pt.get("tag_offset_m") or [0.0, 0.0, 0.0]
-            pos = [float(pt["position_m"][i]) + float(off[i]) for i in range(3)]
+            T_rel = make_T(pt["position_m"], pt["orientation_xyzw"]) @ make_T(off, (0.0, 0.0, 0.0, 1.0))
+            pos = [float(v) for v in T_rel[:3, 3]]
             pos[2] = round(float(pos[2]) + float(pt.get("z_offset_m", 0.0)), 5)
             raw["pot_tag_id"] = int(pt["pot_tag_id"])
             raw["tag_to_release"] = {
